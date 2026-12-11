@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import asyncio
+import base64
+import hashlib
 import json
 import math
 import os
@@ -8,7 +10,9 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import arabic_reshaper
@@ -16,6 +20,7 @@ import requests
 from bidi.algorithm import get_display
 from PIL import Image, ImageDraw, ImageFont
 from pyrogram import Client
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 # ---------------- Config from GitHub Actions ----------------
 with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
@@ -34,6 +39,7 @@ RUNNER_KEY = os.environ["RUNNER_KEY"]
 WORK = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / f"job_{JOB_ID}"
 WORK.mkdir(parents=True, exist_ok=True)
 
+CHUNK = 19 * 1024 * 1024  # 19 MB chunks (under 20 MB Bot API limit)
 VIDEO_EXT = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".flv", ".ts", ".mpeg", ".mpg"}
 
 
@@ -49,6 +55,25 @@ def hook(path, body):
         return r.json() if r.ok else {}
     except Exception:
         return {}
+
+
+def bot_call(method, data=None, files=None, tries=5):
+    last = ""
+    for _ in range(tries):
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=(30, 600))
+            j = r.json()
+            if j.get("ok"):
+                return j["result"]
+            retry = (j.get("parameters") or {}).get("retry_after")
+            last = j.get("description", str(j))[:200]
+            if retry:
+                time.sleep(retry + 1)
+                continue
+        except Exception as e:
+            last = str(e)[:200]
+        time.sleep(3)
+    raise RuntimeError(f"Telegram {method} failed: {last}")
 
 
 def human_size(n):
@@ -103,6 +128,119 @@ def edit_progress(chat_id, msg_id, title, stage, done, total, speed, peers=None)
     )
 
 
+# ---------------- File -> Direct Link (19 MB Chunks) ----------------
+def dl_sig(mfid, exp):
+    return hashlib.sha256(f"dl:{BOT_TOKEN}:{mfid}:{exp}".encode()).hexdigest()[:20]
+
+
+def b64url(s):
+    return base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
+
+
+async def run_tolink(job, store_chat, link_hours):
+    if not store_chat:
+        raise RuntimeError("کانال ذخیره (STORE_CHAT) تنظیم نشده است.")
+
+    app = Client("bot_session", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
+    await app.start()
+    try:
+        msg = await app.get_messages(job["chat_id"], job["rid"])
+        if not msg or not msg.media:
+            raise RuntimeError("فایل پیام پیدا نشد.")
+
+        t0 = time.time()
+        last_ui = [0.0]
+
+        async def dl_prog(current, total):
+            now = time.time()
+            if now - last_ui[0] >= 4:
+                sp = current / max(1.0, now - t0)
+                edit_progress(job["chat_id"], job["msg_id"], job["title"],
+                              "📥 در حال دریافت فایل از تلگرام...", current, total, sp)
+                hook("/hook/hb", {"status": "downloading"})
+                last_ui[0] = now
+
+        dl_path_str = await app.download_media(msg, file_name=str(WORK / "tg_file"), progress=dl_prog)
+        fpath = Path(dl_path_str)
+    finally:
+        await app.stop()
+
+    size = fpath.stat().st_size
+    final_name = job.get("custom_name") or job.get("title") or fpath.name
+    if "." not in final_name and fpath.suffix:
+        final_name += fpath.suffix
+
+    n = max(1, math.ceil(size / CHUNK))
+    out = [None] * n
+    sent_bytes = [0]
+    t1 = time.time()
+    last_up = [0.0]
+
+    def send_chunk(i):
+        with open(fpath, "rb") as f:
+            f.seek(i * CHUNK)
+            data = f.read(CHUNK)
+        m = bot_call(
+            "sendDocument",
+            {"chat_id": store_chat, "disable_notification": "true", "disable_content_type_detection": "true"},
+            {"document": (f"{i:04d}.bin", data, "application/octet-stream")},
+        )
+        out[i] = (m["document"]["file_id"], m["message_id"], m["document"].get("file_size") or len(data))
+        sent_bytes[0] += len(data)
+        now = time.time()
+        if now - last_up[0] >= 4:
+            sp = sent_bytes[0] / max(1.0, now - t1)
+            edit_progress(job["chat_id"], job["msg_id"], final_name,
+                          f"🧩 در حال ساخت لینک ({sum(1 for x in out if x)}/{n} تکه)...", sent_bytes[0], size, sp)
+            hook("/hook/hb", {"status": "uploading"})
+            last_up[0] = now
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(send_chunk, range(n)))
+
+    with ThreadPoolExecutor(8) as pool:
+        paths = list(pool.map(lambda c: bot_call("getFile", {"file_id": c[0]})["file_path"], out))
+
+    exp = int(time.time() + int(link_hours) * 3600)
+    manifest = {"v": 1, "n": final_name, "s": size, "c": CHUNK, "e": exp,
+                "p": [[p, c[0], c[2]] for p, c in zip(paths, out)]}
+    mres = bot_call(
+        "sendDocument",
+        {"chat_id": store_chat, "disable_notification": "true", "disable_content_type_detection": "true"},
+        {"document": ("manifest.json", json.dumps(manifest).encode(), "application/json")},
+    )
+    mfid = mres["document"]["file_id"]
+    mpath = bot_call("getFile", {"file_id": mfid})["file_path"]
+
+    link = f"{BASE}/dl/{exp}/{dl_sig(mfid, exp)}/{mfid}/{b64url(mpath)}/{urllib.parse.quote(final_name)}"
+    msg_ids = [c[1] for c in out] + [mres["message_id"]]
+
+    requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+        json={
+            "chat_id": job["chat_id"],
+            "reply_to_message_id": job["rid"],
+            "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": True},
+            "text": (
+                f"🔗 <b>لینک دانلود مستقیم آماده شد!</b>\n\n"
+                f"📄 <code>{final_name}</code>\n"
+                f"📦 حجم: <code>{human_size(size)}</code>\n"
+                f"⏳ اعتبار لینک: <code>{link_hours} ساعت</code> (حذف خودکار)\n\n"
+                f"<code>{link}</code>"
+            ),
+            "reply_markup": {"inline_keyboard": [[{"text": "⬇️ دانلود مستقیم", "url": link}]]},
+        },
+        timeout=15,
+    )
+    requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMessage",
+        json={"chat_id": job["chat_id"], "message_id": job["msg_id"]},
+        timeout=15,
+    )
+    hook("/hook/link_done", {"chat": store_chat, "ids": msg_ids, "exp": exp})
+
+
 # ---------------- Aria2 Downloader ----------------
 class Aria2:
     def __init__(self, dl_dir):
@@ -154,18 +292,16 @@ def download_with_aria2(job, cfg):
     try:
         if KIND == "dl":
             threads = max(1, min(16, int(cfg.get("threads", 8))))
-            gid = a.call("addUri", [job["url"]], {
-                "split": str(threads),
-                "max-connection-per-server": str(threads),
-                "min-split-size": "1M",
-            })
+            opts = {"split": str(threads), "max-connection-per-server": str(threads), "min-split-size": "1M"}
+            if job.get("custom_name"):
+                opts["out"] = job["custom_name"]
+            gid = a.call("addUri", [job["url"]], opts)
         else:
             if job.get("torrent_file_id"):
                 gf = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
                                   params={"file_id": job["torrent_file_id"]}, timeout=20).json()
                 fpath = gf["result"]["file_path"]
                 tdata = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fpath}", timeout=30).content
-                import base64
                 gid = a.call("addTorrent", base64.b64encode(tdata).decode(), [], {})
             else:
                 gid = a.call("addUri", [job["url"]], {})
@@ -199,7 +335,7 @@ def download_with_aria2(job, cfg):
                 done = int(st.get("completedLength") or 0)
                 speed = float(st.get("downloadSpeed") or 0)
                 peers = int(st.get("connections") or 0) if KIND == "tr" else None
-                name = ((st.get("bittorrent") or {}).get("info") or {}).get("name") or job["title"]
+                name = job.get("custom_name") or ((st.get("bittorrent") or {}).get("info") or {}).get("name") or job["title"]
                 stage = "🧲 در حال دانلود تورنت..." if KIND == "tr" else "⬇️ در حال دانلود لینک مستقیم..."
                 edit_progress(job["chat_id"], job["msg_id"], name, stage, done, total, speed, peers)
                 last_ui = now
@@ -252,15 +388,12 @@ def quality_label(h):
     return f"{h}p"
 
 
-def make_contact_sheet(video_path: Path, info: dict):
-    """Builds a vertical 3x5 (15 screenshots) dark contact sheet matching the user's sample."""
+def make_contact_sheet(video_path: Path, info: dict, display_title: str):
     dur = max(1.0, info["duration"])
     cols, rows = 3, 5
-    count = cols * rows  # 15 screenshots
+    count = cols * rows
     thumb_w, thumb_h = 380, 214
-    pad = 12
-    ts_h = 34
-    header_h = 100
+    pad, ts_h, header_h = 12, 34, 100
 
     canvas_w = pad + cols * (thumb_w + pad)
     canvas_h = header_h + rows * (thumb_h + ts_h + pad) + pad
@@ -272,11 +405,8 @@ def make_contact_sheet(video_path: Path, info: dict):
     meta_font = load_font(18, bold=False)
     ts_font = load_font(18, bold=True)
 
-    # Line 1: Movie Name (RTL supported)
-    title_str = shape_text(video_path.stem[:75])
-    draw.text((pad, 16), title_str, fill=(255, 255, 255), font=title_font)
+    draw.text((pad, 16), shape_text(display_title[:75]), fill=(255, 255, 255), font=title_font)
 
-    # Line 2: Metadata (Duration | Resolution | Size | Codecs)
     meta_str = (
         f"Duration {fmt_time(dur)}  |  {info['width']}x{info['height']} "
         f"({quality_label(info['height'])})  |  {human_size(info['size'])}  |  "
@@ -284,7 +414,6 @@ def make_contact_sheet(video_path: Path, info: dict):
     )
     draw.text((pad, 58), meta_str, fill=(185, 185, 190), font=meta_font)
 
-    # Extract 15 evenly spaced frames at (i + 0.5) * (dur / 15)
     shots_dir = WORK / "shots"
     shots_dir.mkdir(exist_ok=True)
     step = dur / count
@@ -309,7 +438,7 @@ def make_contact_sheet(video_path: Path, info: dict):
             with Image.open(shot_path) as fr:
                 img.paste(fr.convert("RGB"), (x, y))
             if i == 1:
-                cover_thumb = shot_path  # Use 2nd frame as video cover thumbnail
+                cover_thumb = shot_path
 
         ts_label = fmt_time(t)
         bbox = draw.textbbox((0, 0), ts_label, font=ts_font)
@@ -325,23 +454,22 @@ def make_contact_sheet(video_path: Path, info: dict):
 async def upload_videos(job, files):
     app = Client("bot_session", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
     await app.start()
+    rename_kb = InlineKeyboardMarkup([[InlineKeyboardButton("✏️ تغییر نام", callback_data="rename_post")]])
     try:
-        for fpath in files:
-            is_video = fpath.suffix.lower() in VIDEO_EXT
-            if is_video:
-                edit_progress(job["chat_id"], job["msg_id"], fpath.name,
+        for idx, fpath in enumerate(files):
+            display_name = (job.get("custom_name") if len(files) == 1 and job.get("custom_name") else fpath.stem)
+            if fpath.suffix.lower() in VIDEO_EXT:
+                edit_progress(job["chat_id"], job["msg_id"], display_name,
                               "🖼 در حال ساخت تامبنیل ۱۵تایی...", 0, fpath.stat().st_size, 0)
                 info = probe_video(fpath)
-                sheet_path, cover_thumb = make_contact_sheet(fpath, info)
+                sheet_path, cover_thumb = make_contact_sheet(fpath, info, display_name)
 
-                # Send contact sheet photo first
                 await app.send_photo(
                     chat_id=job["chat_id"],
                     photo=str(sheet_path),
-                    caption=f"🎬 <b>{fpath.stem}</b>\n⏱ {fmt_time(info['duration'])} | 📐 {info['width']}x{info['height']} | 📦 {human_size(info['size'])}",
+                    caption=f"🎬 <b>{display_name}</b>\n⏱ {fmt_time(info['duration'])} | 📐 {info['width']}x{info['height']} | 📦 {human_size(info['size'])}",
                 )
 
-                # Upload as playable Telegram Video (up to 2 GB)
                 t0 = time.time()
                 last_ui = [0.0]
 
@@ -349,7 +477,7 @@ async def upload_videos(job, files):
                     now = time.time()
                     if now - last_ui[0] >= 4:
                         sp = current / max(1.0, now - t0)
-                        edit_progress(job["chat_id"], job["msg_id"], fpath.name,
+                        edit_progress(job["chat_id"], job["msg_id"], display_name,
                                       "⬆️ در حال آپلود ویدیو در تلگرام...", current, total, sp)
                         hook("/hook/hb", {"status": "uploading"})
                         last_ui[0] = now
@@ -357,16 +485,17 @@ async def upload_videos(job, files):
                 await app.send_video(
                     chat_id=job["chat_id"],
                     video=str(fpath),
-                    caption=f"🎬 <b>{fpath.stem}</b>",
+                    caption=f"🎬 <b>{display_name}</b>",
                     duration=int(info["duration"]),
                     width=info["width"],
                     height=info["height"],
                     thumb=str(cover_thumb) if cover_thumb and cover_thumb.exists() else None,
                     supports_streaming=True,
+                    reply_markup=rename_kb,
                     progress=prog,
                 )
             else:
-                await app.send_document(chat_id=job["chat_id"], document=str(fpath), caption=fpath.name)
+                await app.send_document(chat_id=job["chat_id"], document=str(fpath), caption=display_name, reply_markup=rename_kb)
     finally:
         await app.stop()
 
@@ -377,6 +506,10 @@ def main():
         return
     job, cfg = res["job"], res.get("cfg") or {}
     try:
+        if KIND == "tolink":
+            asyncio.run(run_tolink(job, res.get("store", ""), res.get("link_hours", 24)))
+            return
+
         files = download_with_aria2(job, cfg)
         if not files:
             raise RuntimeError("هیچ فایلی دانلود نشد.")
