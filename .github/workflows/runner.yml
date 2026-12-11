@@ -19,7 +19,7 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          python3 -m pip install -q -U pyrofork tgcrypto pillow arabic-reshaper python-bidi requests
+          python3 -m pip install -q -U pyrofork tgcrypto telethon cryptg pillow arabic-reshaper python-bidi requests
 
       - name: Run downloader
         env:
