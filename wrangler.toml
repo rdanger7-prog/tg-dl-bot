@@ -1,0 +1,13 @@
+name = "tg-dl-bot"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+keep_vars = true
+
+[[durable_objects.bindings]]
+name = "BOT_DO"
+class_name = "BotDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BotDO"]

@@ -1,0 +1,30 @@
+name: TG Downloader Runner
+run-name: ${{ github.event.client_payload.kind }}-${{ github.event.client_payload.id }}
+
+on:
+  repository_dispatch:
+    types: [tg_dl_job]
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system tools & Persian font
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 ffmpeg fonts-vazirmatn || sudo apt-get install -y -qq aria2 ffmpeg fonts-dejavu-core
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install -q -U pyrofork tgcrypto pillow arabic-reshaper python-bidi requests
+
+      - name: Run downloader
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+        run: python3 runner/bot_runner.py
