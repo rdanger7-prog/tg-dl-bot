@@ -17,9 +17,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq aria2 ffmpeg fonts-vazirmatn || sudo apt-get install -y -qq aria2 ffmpeg fonts-dejavu-core
 
+      - name: Install Deno (for YouTube)
+        if: contains(fromJSON('["yt","tw","mprobe"]'), github.event.client_payload.kind)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
       - name: Install Python dependencies
         run: |
-          python3 -m pip install -q -U pyrofork tgcrypto telethon cryptg pillow arabic-reshaper python-bidi requests
+          python3 -m pip install -q -U pyrofork tgcrypto telethon pillow arabic-reshaper python-bidi requests "yt-dlp[default]"
 
       - name: Run downloader
         env:
