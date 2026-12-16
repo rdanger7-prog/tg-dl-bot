@@ -923,36 +923,43 @@ def auto_cover_images():
 
 
 def make_teaser(video_path: Path, info: dict):
-    """30s GIF teaser: 5 clips x 6s, hard cuts, kept under ~19MB."""
+    """30s video teaser: 5 clips x 6s, hard cuts, original audio, <=854px wide."""
     dur = float(info.get("duration") or 0)
     if dur < 25:
         return None
     clip = min(6.0, max(2.0, dur / 5))
     centers = [0.05, 0.25, 0.45, 0.65, 0.85]
     starts = [min(max(dur * c - clip / 2, 0.0), max(0.0, dur - clip)) for c in centers]
-    out = WORK / f"{video_path.stem}_teaser.gif"
-    # (width, fps, colors) - step down until the GIF is under 19MB
-    for width, fps, colors in [(480, 18, 128), (432, 15, 96), (384, 12, 64)]:
-        vparts = []
-        for i, st in enumerate(starts):
-            vparts.append(
-                f"[0:v]trim=start={st:.2f}:end={st + clip:.2f},setpts=PTS-STARTPTS,"
-                f"scale='min({width},iw)':-2:flags=lanczos,fps={fps}[v{i}]"
+    out = WORK / f"{video_path.stem}_teaser.mp4"
+    vparts, aparts = [], []
+    for i, st in enumerate(starts):
+        vparts.append(
+            f"[0:v]trim=start={st:.2f}:end={st + clip:.2f},setpts=PTS-STARTPTS,"
+            f"scale='min(854,iw)':-2:flags=lanczos,fps=30,format=yuv420p[v{i}]"
+        )
+        if info.get("has_audio"):
+            aparts.append(
+                f"[0:a]atrim=start={st:.2f}:end={st + clip:.2f},asetpts=PTS-STARTPTS,"
+                f"aresample=48000[a{i}]"
             )
-        n = len(starts)
-        graph = ";".join(vparts + [
-            "".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0,split[s0][s1]",
-            f"[s0]palettegen=max_colors={colors}:stats_mode=diff[pal]",
-            "[s1][pal]paletteuse=dither=none[out]",
-        ])
+    n = len(starts)
+    if info.get("has_audio"):
+        graph = ";".join(vparts + aparts +
+                         ["".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[v][a]"])
         cmd = ["ffmpeg", "-y", "-i", str(video_path), "-filter_complex", graph,
-               "-map", "[out]", "-loop", "0", str(out)]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, errors="replace")
-        if r.returncode == 0 and out.exists() and 0 < out.stat().st_size <= 19 * 1024 * 1024:
-            return out
-    if out.exists() and out.stat().st_size > 0:
-        return out
-    raise RuntimeError("teaser gif failed")
+               "-map", "[v]", "-map", "[a]"]
+    else:
+        graph = ";".join(vparts +
+                         ["".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]"])
+        cmd = ["ffmpeg", "-y", "-i", str(video_path),
+               "-f", "lavfi", "-t", f"{clip * n:.2f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+               "-filter_complex", graph, "-map", "[v]", "-map", "1:a"]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, errors="replace")
+    if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        raise RuntimeError("teaser failed: " + (r.stderr or "")[-300:])
+    return out
 
 
 # ---------------- Auto Persian Hardsub (free Workers AI only) ----------------
@@ -1211,7 +1218,7 @@ async def upload_media(job, files):
                 teaser_path = None
                 if single:
                     try:
-                        send_stage(job, "🎞️ <b>در حال ساخت تیزر گیف ۳۰ ثانیه‌ای...</b>")
+                        send_stage(job, "🎞️ <b>در حال ساخت تیزر ۳۰ ثانیه‌ای...</b>")
                         teaser_path = make_teaser(fpath, info)
                     except Exception:
                         teaser_path = None
@@ -1233,10 +1240,16 @@ async def upload_media(job, files):
 
                 if teaser_path and teaser_path.exists():
                     try:
-                        await app.send_animation(
+                        tinfo = probe_video(teaser_path)
+                        await app.send_video(
                             chat_id=job["chat_id"],
-                            animation=str(teaser_path),
+                            video=str(teaser_path),
                             caption=f"🎞️ <b>تیزر {cap_name}</b>",
+                            duration=int(tinfo["duration"]),
+                            width=tinfo["width"],
+                            height=tinfo["height"],
+                            thumb=str(thumb_path) if thumb_path and Path(thumb_path).exists() else None,
+                            supports_streaming=True,
                         )
                     except Exception:
                         pass  # teaser is a bonus; never block the main film
