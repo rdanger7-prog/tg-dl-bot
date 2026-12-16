@@ -7,6 +7,7 @@
 //   GH_REPO     username/repo-name (Text)
 //   RUNNER_KEY  Secret key shared with GitHub Actions (Secret)
 //   STORE_CHAT  Private storage channel ID (-100...) for File -> Link (Text)
+//   AI          Workers AI binding (free tier only; auto Persian subtitles)
 
 const GH_API = 'https://api.github.com';
 const ACTIVE = ['starting', 'downloading', 'uploading'];
@@ -15,6 +16,10 @@ const HB_TIMEOUT = 5 * 60 * 1000;
 const LINK_MAX = 2000 * 1024 * 1024;
 const SUBREQUEST_BUDGET = 46;
 const NEVER_SEC = 4102444800; // 2100-01-01 (0 hours = never delete)
+const OPT_TTL = 2 * 3600 * 1000; // pending per-link options panel lifetime
+const AI_DAILY_NEURON_CAP = 9500; // stay inside the 10,000/day free allocation
+const WHISPER_NEURONS_PER_MIN = 46.63;
+const M2M100_NEURONS_PER_M_TOKENS = 31050;
 
 const DEFAULT_CFG = {
   dl: { max: 2, threads: 8 },
@@ -69,6 +74,7 @@ export class BotDO {
   }
 
   setKV(k, v) { this.kv[k] = v; this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', k, v); }
+  delKV(k) { delete this.kv[k]; this.sql.exec('DELETE FROM kv WHERE k = ?', k); }
   getJSON(k, def) { try { return this.kv[k] ? JSON.parse(this.kv[k]) : def; } catch { return def; } }
   setJSON(k, v) { this.setKV(k, JSON.stringify(v)); }
   saveJob(j) { this.jobs.set(j.id, j); this.sql.exec('INSERT OR REPLACE INTO jobs (id, j) VALUES (?, ?)', j.id, JSON.stringify(j)); }
@@ -108,6 +114,9 @@ export class BotDO {
     }
     if (url.pathname.startsWith('/hook/') && request.method === 'POST') {
       return this.handleRunnerHook(request, url.pathname);
+    }
+    if (url.pathname.startsWith('/ai/') && request.method === 'POST') {
+      return this.handleAi(request, url);
     }
     return new Response('Telegram Downloader & File2Link Bot v2 is running.');
   }
@@ -176,7 +185,8 @@ export class BotDO {
           url: p.url,
           title: p.title || 'Video',
           custom_name: p.custom_name || '',
-          opts: { format: opt.format, mode: opt.mode },
+          cover_file_id: p.cover_file_id || '',
+          opts: { format: opt.format, mode: opt.mode, subtitle: !!p.subtitle },
         });
         await this.updateQueuedMsg(j);
         await this.tick();
@@ -185,13 +195,18 @@ export class BotDO {
 
       if (data === 'rename_post') {
         this.setJSON(`wait:${uid}`, { action: 'rename_post', chat_id: chatId, msg_id: msgId });
-        await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'نام جدید را ارسال کنید ✏️' });
+        await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'کپشن جدید را ارسال کنید ✏️' });
         await tg(this.env, 'sendMessage', {
           chat_id: chatId,
           reply_to_message_id: msgId,
           parse_mode: 'HTML',
-          text: '✏️ <b>نام جدید فیلم را بفرستید</b> (برای لغو /cancel بزنید):',
+          text: '✏️ <b>کپشن جدید را بفرستید</b> (برای لغو /cancel بزنید):\n<i>نام واقعی فایل قبل از آپلود، از پنل گزینه‌ها تنظیم می‌شود.</i>',
         });
+        return;
+      }
+
+      if (data.startsWith('opt:')) {
+        await this.handleOptCallback(cq, uid, chatId, msgId, data);
         return;
       }
 
@@ -222,7 +237,13 @@ export class BotDO {
     if (wait) {
       if (text === '/cancel') {
         this.setKV(`wait:${uid}`, '');
-        await tg(this.env, 'sendMessage', { chat_id: chatId, text: '❌ عملیات لغو شد.' });
+        const pending = wait.pid ? this.getPending(wait.pid) : null;
+        if (pending) {
+          await tg(this.env, 'sendMessage', { chat_id: chatId, text: '↩️ برگشتیم به پنل گزینه‌ها.' });
+          await this.editOptPanel(pending);
+        } else {
+          await tg(this.env, 'sendMessage', { chat_id: chatId, text: '❌ عملیات لغو شد.' });
+        }
         return;
       }
       const handled = await this.handleWaitInput(uid, chatId, msg, wait);
@@ -237,10 +258,10 @@ export class BotDO {
         text:
           '🚀 <b>سلام! به ربات همه‌کاره دانلودر خوش آمدید.</b>\n\n' +
           '📥 <b>لینک مستقیم:</b>\n' +
-          '• لینک بفرستید تا به‌صورت <b>ویدیو + تامبنیل ۱۵تایی</b> ارسال شود.\n' +
-          '• تغییر نام قبل از دانلود: <code>لینک | نام دلخواه.mp4</code>\n\n' +
+          '• لینک بفرستید؛ قبل از دانلود پنل گزینه‌ها می‌آید: <b>✏️ نام فیلم، 🖼️ کاور، 🎙️ زیرنویس فارسی خودکار</b>\n' +
+          '• خروجی: <b>تامبنیل ۳۰تایی + تیزر ۱۵ ثانیه‌ای + ویدیو</b>\n\n' +
           '🎬 <b>یوتیوب و ایکس (توییتر):</b>\n' +
-          '• لینک ویدیو را بفرستید تا لیست کیفیت‌ها با <b>حجم دقیق</b> نمایش داده شود.\n\n' +
+          '• لینک ویدیو را بفرستید، گزینه‌ها را تنظیم کنید و بعد کیفیت را با <b>حجم دقیق</b> انتخاب کنید.\n\n' +
           '🧲 <b>تورنت:</b>\n' +
           '• لینک مگنت (<code>magnet:?...</code>) یا فایل <code>.torrent</code> بفرستید.\n\n' +
           '🔗 <b>تبدیل فایل به لینک مستقیم:</b>\n' +
@@ -261,15 +282,10 @@ export class BotDO {
 
     // 1. Handle .torrent file
     if (msg.document && (msg.document.file_name || '').toLowerCase().endsWith('.torrent')) {
-      const statusMsg = await tg(this.env, 'sendMessage', {
-        chat_id: chatId, text: '⏳ در حال ثبت فایل تورنت در صف...', reply_to_message_id: msg.message_id,
+      await this.createOptPanel({
+        uid, chat_id: chatId, kind: 'tr', torrent_file_id: msg.document.file_id,
+        title: msg.document.file_name.replace(/\.torrent$/i, ''),
       });
-      const j = this.addJob({
-        kind: 'tr', chat_id: chatId, msg_id: statusMsg.result.message_id,
-        torrent_file_id: msg.document.file_id, title: msg.document.file_name.replace(/\.torrent$/i, ''),
-      });
-      await this.updateQueuedMsg(j);
-      await this.tick();
       return;
     }
 
@@ -305,53 +321,28 @@ export class BotDO {
 
     // 3. Handle Magnet link
     if (/^magnet:\?/i.test(cleanUrl)) {
-      const statusMsg = await tg(this.env, 'sendMessage', {
-        chat_id: chatId, text: '⏳ در حال ثبت لینک مگنت در صف...', reply_to_message_id: msg.message_id,
-      });
       let title = customName || 'Torrent';
       if (!customName) {
         const dn = /[?&]dn=([^&]+)/i.exec(cleanUrl);
         if (dn) { try { title = decodeURIComponent(dn[1].replace(/\+/g, ' ')); } catch {} }
       }
-      const j = this.addJob({
-        kind: 'tr', chat_id: chatId, msg_id: statusMsg.result.message_id,
-        url: cleanUrl, title, custom_name: customName,
-      });
-      await this.updateQueuedMsg(j);
-      await this.tick();
+      await this.createOptPanel({ uid, chat_id: chatId, kind: 'tr', url: cleanUrl, title, custom_name: customName });
       return;
     }
 
     // 4. Handle YouTube & X (Twitter) links
     const mediaSite = detectMediaSite(cleanUrl);
     if (mediaSite) {
-      const statusMsg = await tg(this.env, 'sendMessage', {
-        chat_id: chatId, parse_mode: 'HTML',
-        text: `🔎 <b>در حال بررسی لینک ${mediaSite === 'yt' ? 'یوتیوب' : 'ایکس (توییتر)'} و استخراج کیفیت‌ها...</b>`,
-        reply_to_message_id: msg.message_id,
+      await this.createOptPanel({
+        uid, chat_id: chatId, kind: mediaSite, url: cleanUrl,
+        title: mediaSite === 'yt' ? '🎬 ویدیوی یوتیوب' : '🎬 ویدیوی ایکس (توییتر)',
+        custom_name: customName,
       });
-      const pid = 'p' + randomHex(5);
-      const p = {
-        id: pid, site: mediaSite, url: cleanUrl, custom_name: customName,
-        chat_id: chatId, msg_id: statusMsg.result.message_id, created: Date.now(), options: [],
-      };
-      this.saveProbe(p);
-      const r = await this.dispatch({ id: pid, kind: 'mprobe' });
-      if (!r.ok) {
-        this.dropProbe(pid);
-        await tg(this.env, 'editMessageText', {
-          chat_id: chatId, message_id: statusMsg.result.message_id,
-          text: `❌ خطا در ارسال به گیت‌هاب:\n${r.error}`,
-        });
-      }
       return;
     }
 
     // 5. Handle Direct HTTP(S) link
     if (/^https?:\/\/\S+$/i.test(cleanUrl)) {
-      const statusMsg = await tg(this.env, 'sendMessage', {
-        chat_id: chatId, text: '⏳ در حال ثبت لینک مستقیم در صف...', reply_to_message_id: msg.message_id,
-      });
       let title = customName || 'Direct Download';
       if (!customName) {
         try {
@@ -359,12 +350,7 @@ export class BotDO {
           title = decodeURIComponent(u.pathname.split('/').pop() || u.hostname);
         } catch {}
       }
-      const j = this.addJob({
-        kind: 'dl', chat_id: chatId, msg_id: statusMsg.result.message_id,
-        url: cleanUrl, title, custom_name: customName,
-      });
-      await this.updateQueuedMsg(j);
-      await this.tick();
+      await this.createOptPanel({ uid, chat_id: chatId, kind: 'dl', url: cleanUrl, title, custom_name: customName });
       return;
     }
 
@@ -378,14 +364,57 @@ export class BotDO {
   async handleWaitInput(uid, chatId, msg, wait) {
     const text = (msg.text || '').trim();
 
+    if (wait.action === 'opt_name') {
+      const pending = this.getPending(wait.pid);
+      if (!pending) {
+        this.setKV(`wait:${uid}`, '');
+        await tg(this.env, 'sendMessage', { chat_id: chatId, text: '⏳ پنل گزینه‌ها منقضی شده، لینک را دوباره بفرستید.' });
+        return true;
+      }
+      if (!text) {
+        await tg(this.env, 'sendMessage', { chat_id: chatId, text: '✏️ اسم فیلم را به‌صورت متن بفرستید (یا /cancel):' });
+        return true;
+      }
+      pending.custom_name = text.slice(0, 180);
+      this.savePending(pending);
+      this.setKV(`wait:${uid}`, '');
+      await tg(this.env, 'sendMessage', { chat_id: chatId, text: `✅ اسم فیلم تنظیم شد: <b>${escHtml(pending.custom_name)}</b>`, parse_mode: 'HTML' });
+      await this.editOptPanel(pending);
+      return true;
+    }
+
+    if (wait.action === 'opt_cover') {
+      const pending = this.getPending(wait.pid);
+      if (!pending) {
+        this.setKV(`wait:${uid}`, '');
+        await tg(this.env, 'sendMessage', { chat_id: chatId, text: '⏳ پنل گزینه‌ها منقضی شده، لینک را دوباره بفرستید.' });
+        return true;
+      }
+      let fileId = '';
+      if (msg.photo && msg.photo.length) fileId = msg.photo[msg.photo.length - 1].file_id;
+      else if (msg.document && (/^image\//i.test(msg.document.mime_type || '') || /\.(jpe?g|png|webp)$/i.test(msg.document.file_name || ''))) {
+        fileId = msg.document.file_id;
+      }
+      if (!fileId) {
+        await tg(this.env, 'sendMessage', { chat_id: chatId, text: '🖼️ لطفاً عکس کاور را بفرستید (عکس یا فایل تصویری)، یا /cancel بزنید.' });
+        return true;
+      }
+      pending.cover_file_id = fileId;
+      this.savePending(pending);
+      this.setKV(`wait:${uid}`, '');
+      await tg(this.env, 'sendMessage', { chat_id: chatId, text: '✅ کاور فیلم تنظیم شد 🖼️' });
+      await this.editOptPanel(pending);
+      return true;
+    }
+
     if (wait.action === 'rename_post' && text) {
       this.setKV(`wait:${uid}`, '');
       const r = await tg(this.env, 'editMessageCaption', {
         chat_id: wait.chat_id, message_id: wait.msg_id, parse_mode: 'HTML',
         caption: `🎬 <b>${escHtml(text)}</b>`,
-        reply_markup: { inline_keyboard: [[{ text: '✏️ تغییر نام', callback_data: 'rename_post', style: 'primary' }]] },
+        reply_markup: { inline_keyboard: [[{ text: '✏️ تغییر کپشن', callback_data: 'rename_post', style: 'primary' }]] },
       });
-      await tg(this.env, 'sendMessage', { chat_id: chatId, text: r.ok ? '✅ نام فیلم با موفقیت تغییر کرد.' : '❌ خطا در تغییر نام.' });
+      await tg(this.env, 'sendMessage', { chat_id: chatId, text: r.ok ? '✅ کپشن با موفقیت تغییر کرد.' : '❌ خطا در تغییر کپشن.' });
       return true;
     }
 
@@ -468,6 +497,262 @@ export class BotDO {
     }
 
     return false;
+  }
+
+  // ==================== Per-Link Options Panel ====================
+  savePending(p) { this.setJSON(`opt:${p.id}`, p); }
+  getPending(id) {
+    const p = this.getJSON(`opt:${id}`, null);
+    if (!p) return null;
+    if (Date.now() - (p.created || 0) > OPT_TTL) { this.delKV(`opt:${id}`); return null; }
+    return p;
+  }
+  dropPending(id) { this.delKV(`opt:${id}`); }
+  cleanupPending() {
+    const now = Date.now();
+    for (const k of Object.keys(this.kv)) {
+      if (!k.startsWith('opt:')) continue;
+      const p = this.getJSON(k, null);
+      if (!p || now - (p.created || 0) > OPT_TTL) this.delKV(k);
+    }
+  }
+
+  optPanelText(p) {
+    const kindLabel = { dl: '🌐 لینک مستقیم', tr: '🧲 تورنت', yt: '🎬 یوتیوب', tw: '🎬 ایکس (توییتر)' }[p.kind] || '🎬 فیلم';
+    return (
+      `🎛️ <b>گزینه‌های دانلود</b> — ${kindLabel}\n` +
+      `━━━━━━━━━━━━━━━━━━\n` +
+      `🎬 <b>${escHtml(p.title || 'فیلم')}</b>\n\n` +
+      `✏️ <b>اسم فیلم:</b> ${p.custom_name ? `<code>${escHtml(p.custom_name)}</code>` : '<i>پیش‌فرض</i>'}\n` +
+      `🖼️ <b>کاور فیلم:</b> ${p.cover_file_id ? '✅ تنظیم شده' : '<i>خودکار از فیلم</i>'}\n` +
+      `🎙️ <b>زیرنویس فارسی خودکار:</b> ${p.subtitle ? '🟢 روشن' : '🔴 خاموش'}\n\n` +
+      `📦 خروجی: تامبنیل ۳۰تایی 🖼️ + تیزر ۱۵ ثانیه‌ای 🎞️ + فیلم 🎬\n` +
+      `👇 گزینه‌ها را تنظیم کنید و بعد شروع را بزنید:`
+    );
+  }
+
+  optPanelKeyboard(p) {
+    const rows = [
+      [{ text: '🚀 شروع دانلود', callback_data: `opt:${p.id}:start`, style: 'success' }],
+      [
+        { text: '✏️ نام فیلم', callback_data: `opt:${p.id}:name`, style: 'primary' },
+        { text: '🖼️ کاور فیلم', callback_data: `opt:${p.id}:cover`, style: 'primary' },
+      ],
+      [{
+        text: `🎙️ زیرنویس فارسی خودکار: ${p.subtitle ? '🟢 روشن' : '🔴 خاموش'}`,
+        callback_data: `opt:${p.id}:sub`,
+        style: p.subtitle ? 'success' : 'danger',
+      }],
+    ];
+    if (p.cover_file_id) {
+      rows.push([{ text: '🗑️ حذف کاور', callback_data: `opt:${p.id}:coverdel`, style: 'danger' }]);
+    }
+    rows.push([{ text: '❌ لغو', callback_data: `opt:${p.id}:cancel`, style: 'danger' }]);
+    return { inline_keyboard: rows };
+  }
+
+  async createOptPanel({ uid, chat_id, kind, url = '', torrent_file_id = '', title = '', custom_name = '' }) {
+    this.cleanupPending();
+    const p = {
+      id: randomHex(5), uid: String(uid), chat_id, msg_id: 0, kind, url, torrent_file_id,
+      title: String(title || 'فیلم').slice(0, 180),
+      custom_name: String(custom_name || '').slice(0, 180),
+      cover_file_id: '', subtitle: false, created: Date.now(),
+    };
+    const sent = await tg(this.env, 'sendMessage', {
+      chat_id, parse_mode: 'HTML', text: this.optPanelText(p), reply_markup: this.optPanelKeyboard(p),
+    });
+    if (sent.ok && sent.result) p.msg_id = sent.result.message_id;
+    this.savePending(p);
+    return p;
+  }
+
+  async editOptPanel(p) {
+    if (!p.msg_id) return;
+    await tg(this.env, 'editMessageText', {
+      chat_id: p.chat_id, message_id: p.msg_id, parse_mode: 'HTML',
+      text: this.optPanelText(p), reply_markup: this.optPanelKeyboard(p),
+    });
+  }
+
+  async handleOptCallback(cq, uid, chatId, msgId, data) {
+    const [, pid, action] = data.split(':');
+    const p = this.getPending(pid);
+    if (!p) {
+      return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '⏳ این پنل منقضی شده، لینک را دوباره بفرستید.', show_alert: true });
+    }
+    if (!this.isAdmin(uid) && String(p.uid) !== String(uid)) {
+      return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '⛔ این پنل مال شما نیست.', show_alert: true });
+    }
+    p.chat_id = chatId;
+    p.msg_id = msgId;
+
+    if (action === 'cancel') {
+      this.dropPending(pid);
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '❌ لغو شد' });
+      await tg(this.env, 'editMessageText', { chat_id: chatId, message_id: msgId, text: '❌ دانلود لغو شد.' });
+      return;
+    }
+    if (action === 'name') {
+      this.savePending(p);
+      this.setJSON(`wait:${uid}`, { action: 'opt_name', pid });
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '✏️ اسم فیلم را بفرستید' });
+      await tg(this.env, 'sendMessage', {
+        chat_id: chatId, parse_mode: 'HTML',
+        text: '✏️ <b>اسم دلخواه فیلم را بفرستید</b> (بدون پسوند هم می‌شود):\n<i>همین اسم، نام واقعی فایل در تلگرام می‌شود. برای لغو /cancel بزنید.</i>',
+      });
+      return;
+    }
+    if (action === 'cover') {
+      this.savePending(p);
+      this.setJSON(`wait:${uid}`, { action: 'opt_cover', pid });
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🖼️ عکس کاور را بفرستید' });
+      await tg(this.env, 'sendMessage', {
+        chat_id: chatId, parse_mode: 'HTML',
+        text: '🖼️ <b>عکس کاور فیلم را بفرستید</b> (بهتر است افقی ۱۶:۹ باشد):\n<i>برای لغو /cancel بزنید.</i>',
+      });
+      return;
+    }
+    if (action === 'coverdel') {
+      p.cover_file_id = '';
+      this.savePending(p);
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🗑️ کاور حذف شد' });
+      await this.editOptPanel(p);
+      return;
+    }
+    if (action === 'sub') {
+      p.subtitle = !p.subtitle;
+      this.savePending(p);
+      await tg(this.env, 'answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: p.subtitle ? '🎙️ زیرنویس فارسی خودکار روشن شد 🟢' : '🎙️ زیرنویس فارسی خودکار خاموش شد 🔴',
+      });
+      await this.editOptPanel(p);
+      return;
+    }
+    if (action === 'start') {
+      this.dropPending(pid);
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🚀 شروع شد!' });
+      if (p.kind === 'yt' || p.kind === 'tw') {
+        await tg(this.env, 'editMessageText', {
+          chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+          text: `🔎 <b>در حال بررسی لینک ${p.kind === 'yt' ? 'یوتیوب' : 'ایکس (توییتر)'} و استخراج کیفیت‌ها...</b>`,
+        });
+        const probeId = 'p' + randomHex(5);
+        const probe = {
+          id: probeId, site: p.kind, url: p.url, custom_name: p.custom_name || '',
+          cover_file_id: p.cover_file_id || '', subtitle: !!p.subtitle,
+          chat_id: chatId, msg_id: msgId, created: Date.now(), options: [],
+        };
+        this.saveProbe(probe);
+        const r = await this.dispatch({ id: probeId, kind: 'mprobe' });
+        if (!r.ok) {
+          this.dropProbe(probeId);
+          await tg(this.env, 'editMessageText', {
+            chat_id: chatId, message_id: msgId, text: `❌ خطا در ارسال به گیت‌هاب:\n${r.error}`,
+          });
+        }
+        return;
+      }
+      const j = this.addJob({
+        kind: p.kind, chat_id: chatId, msg_id: msgId, url: p.url || '',
+        torrent_file_id: p.torrent_file_id || '', title: p.title || 'فیلم',
+        custom_name: p.custom_name || '', cover_file_id: p.cover_file_id || '',
+        opts: { subtitle: !!p.subtitle },
+      });
+      await this.updateQueuedMsg(j);
+      await this.tick();
+      return;
+    }
+    await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'گزینه نامعتبر است.' });
+  }
+
+  // ==================== Workers AI (free tier only) ====================
+  aiNeuronKey() { return `ai_neurons:${new Date().toISOString().slice(0, 10)}`; }
+  reserveNeurons(estimate) {
+    const key = this.aiNeuronKey();
+    const used = Number(this.kv[key] || 0);
+    if (used + estimate > AI_DAILY_NEURON_CAP) return false;
+    this.setKV(key, String(Math.round(used + estimate)));
+    return true;
+  }
+  refundNeurons(estimate) {
+    const key = this.aiNeuronKey();
+    const used = Number(this.kv[key] || 0);
+    this.setKV(key, String(Math.max(0, Math.round(used - estimate))));
+  }
+
+  async handleAi(request, url) {
+    const key = request.headers.get('X-Runner-Key') || '';
+    if (!this.env.RUNNER_KEY || key !== this.env.RUNNER_KEY) return json({ error: 'forbidden' }, 403);
+    if (!this.env.AI) {
+      return json({ error: 'ai_binding_missing', message: 'بایندینگ AI در کلودفلر فعال نیست.' }, 503);
+    }
+    try {
+      if (url.pathname === '/ai/transcribe') return await this.aiTranscribe(request, url);
+      if (url.pathname === '/ai/translate') return await this.aiTranslate(request);
+    } catch (e) {
+      return json({ error: 'ai_failed', message: String(e && e.message || e).slice(0, 250) }, 502);
+    }
+    return json({ error: 'not_found' }, 404);
+  }
+
+  async aiTranscribe(request, url) {
+    const buf = await request.arrayBuffer();
+    if (!buf.byteLength) return json({ error: 'empty_audio' }, 400);
+    if (buf.byteLength > 25 * 1024 * 1024) return json({ error: 'audio_too_large' }, 413);
+    const language = url.searchParams.get('language') || request.headers.get('X-Audio-Language') || 'en';
+    let duration = Number(url.searchParams.get('duration') || request.headers.get('X-Audio-Duration') || 0);
+    if (!duration || duration < 0) duration = (buf.byteLength * 8) / 32000; // assume 32 kbps mp3
+    const estimate = Math.ceil((duration / 60) * WHISPER_NEURONS_PER_MIN);
+    if (!this.reserveNeurons(estimate)) {
+      return json({ error: 'ai_quota', message: 'سقف رایگان روزانه زیرنویس خودکار تمام شده است.' }, 429);
+    }
+    try {
+      const result = await this.env.AI.run('@cf/openai/whisper-large-v3-turbo', {
+        audio: arrayBufferToBase64(buf),
+        task: 'transcribe',
+        language,
+        vad_filter: true,
+        beam_size: 1,
+      });
+      let segments = Array.isArray(result?.segments) ? result.segments : [];
+      segments = segments
+        .map((sg) => ({ start: Number(sg.start) || 0, end: Number(sg.end) || 0, text: String(sg.text || '').trim() }))
+        .filter((sg) => sg.text && sg.end > sg.start);
+      if (!segments.length && result?.text) {
+        segments = [{ start: 0, end: duration, text: String(result.text).trim() }];
+      }
+      return json({ ok: true, segments, text: result?.text || '' });
+    } catch (e) {
+      this.refundNeurons(estimate);
+      throw e;
+    }
+  }
+
+  async aiTranslate(request) {
+    const d = await request.json().catch(() => ({}));
+    const texts = Array.isArray(d.texts) ? d.texts.slice(0, 40).map((t) => String(t || '').slice(0, 1000)) : [];
+    if (!texts.length) return json({ ok: true, texts: [] });
+    const inChars = texts.reduce((a, t) => a + t.length, 0);
+    const estTokens = (inChars + inChars * 1.2) / 3; // rough in+out token estimate
+    const estimate = Math.ceil((estTokens / 1e6) * M2M100_NEURONS_PER_M_TOKENS);
+    if (!this.reserveNeurons(estimate)) {
+      return json({ error: 'ai_quota', message: 'سقف رایگان روزانه زیرنویس خودکار تمام شده است.' }, 429);
+    }
+    try {
+      const out = await Promise.all(texts.map(async (text) => {
+        if (!text.trim()) return '';
+        const r = await this.env.AI.run('@cf/meta/m2m100-1.2b', {
+          text, source_lang: 'en', target_lang: 'fa',
+        });
+        return String(r?.translated_text || r?.text || r?.response || '').trim();
+      }));
+      return json({ ok: true, texts: out });
+    } catch (e) {
+      this.refundNeurons(estimate);
+      throw e;
+    }
   }
 
   // ==================== Admin Panel & Sub-Panels ====================
@@ -651,9 +936,9 @@ export class BotDO {
   }
 
   // ==================== Job Queue & Auto-Cleanup ====================
-  addJob({ kind, chat_id, msg_id, rid = 0, url = '', torrent_file_id = '', title = '', custom_name = '', opts = {} }) {
+  addJob({ kind, chat_id, msg_id, rid = 0, url = '', torrent_file_id = '', title = '', custom_name = '', cover_file_id = '', opts = {} }) {
     const j = {
-      id: randomHex(6), kind, chat_id, msg_id, rid, url, torrent_file_id, opts,
+      id: randomHex(6), kind, chat_id, msg_id, rid, url, torrent_file_id, cover_file_id, opts,
       title: title.slice(0, 180), custom_name: custom_name.slice(0, 180),
       status: 'queued', created: Date.now(), started: 0, hb: Date.now(), run_id: 0,
     };
@@ -748,9 +1033,15 @@ export class BotDO {
       if (now - p.created > 3600 * 1000) this.dropProbe(p.id);
     }
 
+    // Clean expired per-link options panels
+    this.cleanupPending();
+
     let next = Infinity;
     if ([...this.jobs.values()].some((j) => ACTIVE.includes(j.status) || j.status === 'queued')) {
       next = Math.min(next, now + 30000);
+    }
+    if (Object.keys(this.kv).some((k) => k.startsWith('opt:'))) {
+      next = Math.min(next, now + 10 * 60 * 1000);
     }
     for (const l of this.links.values()) {
       if (l.exp < NEVER_SEC * 1000) next = Math.min(next, Math.max(now + 10000, l.exp + 2000));
@@ -794,7 +1085,7 @@ export class BotDO {
           }
           rows.push(row);
         }
-        rows.push([{ text: '❌ لغو', callback_data: `ytdl:${id}:cancel`, style: 'danger' }]);
+        rows.push([{ text: '❌ لغو دانلود', callback_data: `ytdl:${id}:cancel`, style: 'danger' }]);
         await tg(this.env, 'editMessageText', {
           chat_id: p.chat_id, message_id: p.msg_id, parse_mode: 'HTML',
           text:
@@ -1044,6 +1335,15 @@ function pickMedia(m) {
   return null;
 }
 function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(bin);
+}
 function randomHex(n) {
   const b = new Uint8Array(n);
   crypto.getRandomValues(b);

@@ -11,3 +11,7 @@ class_name = "BotDO"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["BotDO"]
+
+# Workers AI (free daily allocation only; auto Persian subtitles)
+[ai]
+binding = "AI"

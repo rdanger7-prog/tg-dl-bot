@@ -3,6 +3,8 @@ import asyncio
 import base64
 import copy
 import hashlib
+import html
+import inspect
 import json
 import math
 import os
@@ -20,7 +22,7 @@ from pathlib import Path
 import arabic_reshaper
 import requests
 from bidi.algorithm import get_display
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pyrogram import Client
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -149,10 +151,39 @@ def edit_progress(chat_id, msg_id, title, stage, done, total, speed, peers=None)
             "message_id": msg_id,
             "parse_mode": "HTML",
             "text": "\n".join(lines),
-            "reply_markup": {"inline_keyboard": [[{"text": "❌ لغو", "callback_data": f"cancel:{JOB_ID}"}]]},
+            "reply_markup": {"inline_keyboard": [[{"text": "❌ لغو", "callback_data": f"cancel:{JOB_ID}", "style": "danger"}]]},
         },
         timeout=15,
     )
+
+
+def send_stage(job, text):
+    """Simple emoji stage message (replaces the progress message)."""
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
+            json={
+                "chat_id": job["chat_id"], "message_id": job["msg_id"],
+                "parse_mode": "HTML", "text": text,
+                "reply_markup": {"inline_keyboard": [[
+                    {"text": "❌ لغو", "callback_data": f"cancel:{JOB_ID}", "style": "danger"}]]},
+            },
+            timeout=15,
+        )
+    except Exception:
+        pass
+    hook("/hook/hb", {"status": "downloading"})
+
+
+def notify(job, text):
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={"chat_id": job["chat_id"], "parse_mode": "HTML", "text": text},
+            timeout=15,
+        )
+    except Exception:
+        pass
 
 
 def write_cookies_file(cookies_text):
@@ -591,7 +622,8 @@ def download_with_aria2(job, cfg):
             threads = max(1, min(16, int(cfg.get("threads", 8))))
             opts = {"split": str(threads), "max-connection-per-server": str(threads), "min-split-size": "1M"}
             if job.get("custom_name"):
-                opts["out"] = job["custom_name"]
+                # Safe temp name only; the true filename is set before upload.
+                opts["out"] = safe_filename(job["custom_name"], fallback_ext=".mp4")
             gid = a.call("addUri", [job["url"]], opts)
         else:
             if job.get("torrent_file_id"):
@@ -659,13 +691,20 @@ def probe_video(path: Path):
     h = int(vstream.get("height") or 720)
     vcodec = (vstream.get("codec_name") or "H264").upper()
     acodec = (astream.get("codec_name") or "AAC").upper()
-    return {"duration": dur, "width": w, "height": h, "vcodec": vcodec, "acodec": acodec, "size": path.stat().st_size}
+    return {"duration": dur, "width": w, "height": h, "vcodec": vcodec, "acodec": acodec,
+            "size": path.stat().st_size, "has_audio": bool(astream)}
 
 
-def load_font(size, bold=False):
-    candidates = [
-        "/usr/share/fonts/truetype/vazirmatn/Vazirmatn-Bold.ttf" if bold else "/usr/share/fonts/truetype/vazirmatn/Vazirmatn-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+def load_font(size, bold=False, black=False):
+    if black:
+        names = ["Vazirmatn-Black.ttf", "Vazirmatn-ExtraBold.ttf", "Vazirmatn-Bold.ttf"]
+    elif bold:
+        names = ["Vazirmatn-Bold.ttf", "Vazirmatn-SemiBold.ttf"]
+    else:
+        names = ["Vazirmatn-Regular.ttf", "Vazirmatn-Medium.ttf"]
+    candidates = [f"/usr/share/fonts/truetype/vazirmatn/{n}" for n in names] + [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if (bold or black)
+        else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
     for p in candidates:
         if os.path.exists(p):
@@ -674,7 +713,16 @@ def load_font(size, bold=False):
 
 
 def shape_text(text):
-    return get_display(arabic_reshaper.reshape(text))
+    text = str(text or "")
+    if re.search(r"[\u0600-\u06FF]", text):
+        return get_display(arabic_reshaper.reshape(text))
+    return text
+
+
+def fmt_ts(sec):
+    sec = max(0, int(sec or 0))
+    h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
 def quality_label(h):
@@ -684,89 +732,521 @@ def quality_label(h):
     return f"{h}p"
 
 
-def make_contact_sheet(video_path: Path, info: dict, display_title: str):
-    dur = max(1.0, info["duration"])
-    cols, rows = 3, 5
-    count = cols * rows
-    thumb_w, thumb_h = 380, 214
-    pad, ts_h, header_h = 12, 34, 100
-
-    canvas_w = pad + cols * (thumb_w + pad)
-    canvas_h = header_h + rows * (thumb_h + ts_h + pad) + pad
-
-    img = Image.new("RGB", (canvas_w, canvas_h), (20, 20, 22))
-    draw = ImageDraw.Draw(img)
-
-    title_font = load_font(26, bold=True)
-    meta_font = load_font(18, bold=False)
-    ts_font = load_font(18, bold=True)
-
-    draw.text((pad, 16), shape_text(display_title[:75]), fill=(255, 255, 255), font=title_font)
-
-    meta_str = (
-        f"Duration {fmt_time(dur)}  |  {info['width']}x{info['height']} "
-        f"({quality_label(info['height'])})  |  {human_size(info['size'])}  |  "
-        f"{info['vcodec']} / {info['acodec']}"
+def _extract_frame(video_path, t, out_path, w, h):
+    subprocess.run(
+        ["ffmpeg", "-y", "-ss", f"{t:.2f}", "-i", str(video_path),
+         "-frames:v", "1", "-q:v", "3", "-vf",
+         f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
+         str(out_path)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
     )
-    draw.text((pad, 58), meta_str, fill=(185, 185, 190), font=meta_font)
+    return out_path
+
+
+def _rounded(img, radius=16):
+    mask = Image.new("L", img.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, img.size[0] - 1, img.size[1] - 1], radius, fill=255)
+    out = Image.new("RGBA", img.size)
+    out.paste(img.convert("RGB"), (0, 0))
+    out.putalpha(mask)
+    return out
+
+
+def _lerp(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def make_contact_sheet(video_path: Path, info: dict, display_title: str):
+    """30-frame contact sheet, 5 cols x 6 rows (design: thumbnail-30-preview)."""
+    dur = max(1.0, info["duration"])
+    cols, rows = 5, 6
+    count = cols * rows
+    tw, th, gap, margin = 360, 202, 14, 28
+    header_h, footer_h = 158, 58
+    canvas_w = margin * 2 + cols * tw + (cols - 1) * gap
+    canvas_h = header_h + rows * th + (rows - 1) * gap + footer_h
 
     shots_dir = WORK / "shots"
     shots_dir.mkdir(exist_ok=True)
-    step = dur / count
-    cover_thumb = None
+    times = [(i + 0.5) * dur / count for i in range(count)]
+    shot_paths = [shots_dir / f"s_{i:02d}.jpg" for i in range(count)]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(lambda a: _extract_frame(video_path, a[0], a[1], tw, th),
+                      zip(times, shot_paths)))
+
+    img = Image.new("RGB", (canvas_w, canvas_h), (11, 13, 22))
+    draw = ImageDraw.Draw(img, "RGBA")
+    for x in range(canvas_w):
+        draw.line([(x, 0), (x, 6)], fill=_lerp((124, 58, 237), (14, 165, 233), x / canvas_w))
+    draw.ellipse([canvas_w - 420, -260, canvas_w + 160, 190], fill=(124, 58, 237, 42))
+    draw.ellipse([-220, -200, 300, 170], fill=(14, 165, 233, 34))
+
+    title_font = load_font(43, black=True)
+    meta_font = load_font(23)
+    badge_font = load_font(22, bold=True)
+    small_font = load_font(21)
+    ts_font = load_font(20, bold=True)
+    num_font = load_font(18, bold=True)
+
+    # play badge + title (right, RTL header)
+    bx, by, bs = canvas_w - margin - 76, 34, 76
+    draw.rounded_rectangle([bx, by, bx + bs, by + bs], 22, fill=(124, 58, 237, 255))
+    draw.polygon([(bx + 30, by + 23), (bx + 30, by + 53), (bx + 56, by + 38)], fill=(255, 255, 255))
+    title = str(display_title or "فیلم")[:60]
+    draw.text((canvas_w - margin - 96, 38), shape_text(title), font=title_font,
+              fill=(255, 255, 255), anchor="ra")
+
+    metas = [fmt_ts(dur), f"{info['width']}x{info['height']} • {quality_label(info['height'])}",
+             human_size(info["size"]), f"{info['vcodec']} / {info['acodec']}"]
+    widths = []
+    for m in metas:
+        b = draw.textbbox((0, 0), m, font=meta_font)
+        widths.append(b[2] - b[0] + 30)
+    x = canvas_w - margin - 96 - sum(widths) - 10 * (len(metas) - 1)
+    for m, wd in zip(metas, widths):
+        draw.rounded_rectangle([x, 96, x + wd, 136], 20,
+                               fill=(255, 255, 255, 22), outline=(255, 255, 255, 38), width=1)
+        draw.text((x + wd / 2, 116), m, font=meta_font, fill=(235, 240, 255), anchor="mm")
+        x += wd + 10
+
+    badge = shape_text("پیش‌نمایش ۳۰ فریمی")
+    b = draw.textbbox((0, 0), badge, font=badge_font)
+    bw = b[2] - b[0] + 36
+    draw.rounded_rectangle([margin, 48, margin + bw, 94], 23, fill=(14, 165, 233, 255))
+    draw.text((margin + bw / 2, 71), badge, font=badge_font, fill=(255, 255, 255), anchor="mm")
 
     for i in range(count):
-        t = (i + 0.5) * step
-        shot_path = shots_dir / f"s_{i:02d}.jpg"
-        subprocess.run(
-            ["ffmpeg", "-y", "-ss", f"{t:.2f}", "-i", str(video_path),
-             "-frames:v", "1", "-q:v", "3", "-vf",
-             f"scale={thumb_w}:{thumb_h}:force_original_aspect_ratio=decrease,"
-             f"pad={thumb_w}:{thumb_h}:(ow-iw)/2:(oh-ih)/2:color=black",
-             str(shot_path)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
         r, c = divmod(i, cols)
-        x = pad + c * (thumb_w + pad)
-        y = header_h + r * (thumb_h + ts_h + pad)
+        x = margin + c * (tw + gap)
+        y = header_h + r * (th + gap)
+        if shot_paths[i].exists() and shot_paths[i].stat().st_size > 0:
+            with Image.open(shot_paths[i]) as fr:
+                frame = _rounded(fr.convert("RGB").resize((tw, th)), 16)
+            img.paste(frame, (x, y), frame)
+        else:
+            draw.rounded_rectangle([x, y, x + tw, y + th], 16, fill=(30, 34, 48, 255))
+        draw.rounded_rectangle([x, y, x + tw - 1, y + th - 1], 16,
+                               outline=(255, 255, 255, 52), width=1)
+        draw.rounded_rectangle([x + tw - 52, y + 10, x + tw - 10, y + 40], 15, fill=(0, 0, 0, 138))
+        draw.text((x + tw - 31, y + 25), f"{i + 1:02d}", font=num_font,
+                  fill=(255, 255, 255), anchor="mm")
+        draw.rounded_rectangle([x + 10, y + th - 42, x + 96, y + th - 10], 16, fill=(0, 0, 0, 150))
+        draw.text((x + 53, y + th - 26), fmt_ts(times[i]), font=ts_font,
+                  fill=(255, 255, 255), anchor="mm")
 
-        if shot_path.exists():
-            with Image.open(shot_path) as fr:
-                img.paste(fr.convert("RGB"), (x, y))
-            if i == 1:
-                cover_thumb = shot_path
-
-        ts_label = fmt_time(t)
-        bbox = draw.textbbox((0, 0), ts_label, font=ts_font)
-        tw = bbox[2] - bbox[0]
-        draw.text((x + (thumb_w - tw) // 2, y + thumb_h + 6), ts_label, fill=(235, 235, 240), font=ts_font)
+    fy = canvas_h - footer_h
+    draw.text((canvas_w - margin, fy + 16), shape_text("ساخته‌شده با ربات دانلودر"),
+              font=small_font, fill=(170, 180, 205), anchor="ra")
+    draw.text((margin, fy + 16), "tg-dl-bot", font=load_font(22, bold=True),
+              fill=(125, 211, 252), anchor="la")
 
     sheet_path = WORK / f"{video_path.stem}_sheet.jpg"
-    img.save(sheet_path, "JPEG", quality=90)
-    return sheet_path, cover_thumb
+    img.save(sheet_path, "JPEG", quality=92)
 
+    # default video thumb: a frame from ~10% into the film, 320x180, <200KB
+    thumb_path = None
+    for cand in (shot_paths[2], shot_paths[0], shot_paths[count // 2]):
+        if cand.exists() and cand.stat().st_size > 0:
+            thumb_path = WORK / "default_thumb.jpg"
+            with Image.open(cand) as fr:
+                fr.convert("RGB").resize((320, 180)).save(thumb_path, "JPEG", quality=85)
+            break
+    return sheet_path, thumb_path
+
+
+
+# ---------------- Filename, Cover & Teaser ----------------
+def sanitize_custom_name(name, ext):
+    """True Telegram filename: sanitized stem + the original extension."""
+    ext = (ext or ".mp4").lower()
+    if not ext.startswith("."):
+        ext = "." + ext
+    stem = str(name or "").strip()
+    known = os.path.splitext(stem)[1].lower()
+    if known in KNOWN_EXT:
+        stem = stem[: -len(known)]
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f\r\n]', "_", stem)
+    stem = re.sub(r"\s+", " ", stem).strip(" ._") or "video"
+    return stem[:120].strip() + ext
+
+
+def rename_for_upload(fpath: Path, custom_name: str):
+    if not custom_name:
+        return fpath
+    target = fpath.with_name(sanitize_custom_name(custom_name, fpath.suffix))
+    if target == fpath:
+        return fpath
+    if target.exists():
+        target = fpath.with_name(target.stem + "_1" + target.suffix)
+    os.replace(fpath, target)
+    return target
+
+
+def make_cover_images(src_path: Path):
+    """Center-crop 16:9 -> 1280x720 cover + 320x180 thumb (<200KB)."""
+    with Image.open(src_path) as im:
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        w, h = im.size
+        target_ratio = 16 / 9
+        if w / h > target_ratio:
+            nw = int(h * target_ratio)
+            box = ((w - nw) // 2, 0, (w - nw) // 2 + nw, h)
+        else:
+            nh = int(w / target_ratio)
+            box = (0, (h - nh) // 2, w, (h - nh) // 2 + nh)
+        cropped = im.crop(box)
+    cover = WORK / "custom_cover.jpg"
+    thumb = WORK / "custom_thumb.jpg"
+    cropped.resize((1280, 720)).save(cover, "JPEG", quality=88)
+    quality = 85
+    while True:
+        cropped.resize((320, 180)).save(thumb, "JPEG", quality=quality)
+        if thumb.stat().st_size < 200 * 1024 or quality <= 40:
+            break
+        quality -= 15
+    return cover, thumb
+
+
+def download_custom_cover(file_id):
+    gf = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
+                      params={"file_id": file_id}, timeout=30).json()
+    file_path = (gf.get("result") or {}).get("file_path")
+    if not gf.get("ok") or not file_path:
+        raise RuntimeError("cover getFile failed")
+    data = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=60).content
+    raw = WORK / "cover_raw"
+    raw.write_bytes(data)
+    return make_cover_images(raw)
+
+
+def make_teaser(video_path: Path, info: dict):
+    """15s teaser: 5 clips from across the film, fades, original audio, <=720p."""
+    dur = float(info.get("duration") or 0)
+    if dur < 20:
+        return None
+    clip = 3.0 if dur >= 45 else 2.0
+    centers = [0.05, 0.25, 0.45, 0.65, 0.85]
+    starts = [min(max(dur * c - clip / 2, 0.0), max(0.0, dur - clip)) for c in centers]
+    fade = 0.25
+    out = WORK / f"{video_path.stem}_teaser.mp4"
+
+    vparts, aparts = [], []
+    for i, st in enumerate(starts):
+        vparts.append(
+            f"[0:v]trim=start={st:.2f}:end={st + clip:.2f},setpts=PTS-STARTPTS,"
+            f"scale=-2:'min(720,ih)',fps=30,format=yuv420p,"
+            f"fade=t=in:st=0:d={fade},fade=t=out:st={clip - fade:.2f}:d={fade}[v{i}]"
+        )
+        if info.get("has_audio"):
+            aparts.append(
+                f"[0:a]atrim=start={st:.2f}:end={st + clip:.2f},asetpts=PTS-STARTPTS,"
+                f"aresample=48000,afade=t=in:st=0:d={fade},afade=t=out:st={clip - fade:.2f}:d={fade}[a{i}]"
+            )
+    n = len(starts)
+    if info.get("has_audio"):
+        graph = ";".join(vparts + aparts +
+                         ["".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[v][a]"])
+        cmd = ["ffmpeg", "-y", "-i", str(video_path), "-filter_complex", graph,
+               "-map", "[v]", "-map", "[a]"]
+    else:
+        graph = ";".join(vparts +
+                         ["".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]"])
+        cmd = ["ffmpeg", "-y", "-i", str(video_path),
+               "-f", "lavfi", "-t", f"{clip * n:.2f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+               "-filter_complex", graph, "-map", "[v]", "-map", "1:a"]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, errors="replace")
+    if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        raise RuntimeError("teaser ffmpeg failed: " + (r.stderr or "")[-300:])
+    return out
+
+
+# ---------------- Auto Persian Hardsub (free Workers AI only) ----------------
+class SubtitleError(RuntimeError):
+    pass
+
+
+def _ai_post(path, **kw):
+    headers = {"X-Runner-Key": RUNNER_KEY, **kw.pop("headers", {})}
+    r = requests.post(BASE + path, headers=headers, timeout=kw.pop("timeout", 180), **kw)
+    try:
+        data = r.json()
+    except Exception:
+        data = {}
+    if r.status_code == 429 or data.get("error") == "ai_quota":
+        raise SubtitleError("quota")
+    if r.status_code == 503 or data.get("error") == "ai_binding_missing":
+        raise SubtitleError("ai_binding_missing")
+    if not r.ok or data.get("error"):
+        raise SubtitleError(str(data.get("message") or data.get("error") or f"HTTP {r.status_code}")[:200])
+    return data
+
+
+def clean_segments(segments):
+    out = []
+    for sg in sorted(segments, key=lambda x: x["start"]):
+        text = re.sub(r"\s+", " ", str(sg.get("text") or "")).strip()
+        start, end = float(sg["start"]), float(sg["end"])
+        if not text or end <= start:
+            continue
+        # split very long lines, time proportional to length
+        chunks = [text]
+        while any(len(c) > 84 for c in chunks):
+            nxt = []
+            for c in chunks:
+                if len(c) <= 84:
+                    nxt.append(c)
+                    continue
+                cut = c.rfind(" ", 0, 84)
+                cut = cut if cut > 30 else 84
+                nxt += [c[:cut].strip(), c[cut:].strip()]
+            chunks = [c for c in nxt if c]
+        total_chars = sum(len(c) for c in chunks) or 1
+        t = start
+        for c in chunks:
+            span = (end - start) * len(c) / total_chars
+            out.append({"start": t, "end": max(t + 0.8, t + span), "text": c})
+            t += span
+    # merge tiny neighbours
+    merged = []
+    for sg in out:
+        if (merged and sg["start"] - merged[-1]["end"] < 0.3
+                and len(merged[-1]["text"]) + len(sg["text"]) < 70
+                and sg["end"] - merged[-1]["start"] < 7):
+            merged[-1]["text"] += " " + sg["text"]
+            merged[-1]["end"] = sg["end"]
+        else:
+            merged.append(dict(sg))
+    return merged
+
+
+def _ass_time(sec):
+    sec = max(0.0, float(sec))
+    h, m = int(sec // 3600), int(sec % 3600 // 60)
+    return f"{h}:{m:02d}:{sec % 60:05.2f}"
+
+
+def _srt_time(sec):
+    sec = max(0.0, float(sec))
+    h, m = int(sec // 3600), int(sec % 3600 // 60)
+    return f"{h:02d}:{m:02d}:{int(sec % 60):02d},{int(round((sec % 1) * 1000)):03d}"
+
+
+def _wrap_fa(text, width=42):
+    words, lines, cur = str(text).split(), [], ""
+    for w in words:
+        if cur and len(cur) + 1 + len(w) > width:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = f"{cur} {w}".strip()
+    if cur:
+        lines.append(cur)
+    return lines[:2] if len(lines) <= 2 else [lines[0], " ".join(lines[1:])]
+
+
+def build_ass(segments_fa):
+    header = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 0\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        # yellow text, thin black outline, BorderStyle 1 = NO background/box, no blur
+        "Style: Default,Vazirmatn,42,&H0000D6FF,&H0000D6FF,&H00000000,&H00000000,"
+        "-1,0,0,0,100,100,0,0,1,2.5,1,2,40,40,36,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    lines = []
+    for sg in segments_fa:
+        text = "\\N".join(_wrap_fa(sg["text"]))
+        text = text.replace("{", "(").replace("}", ")")
+        lines.append(f"Dialogue: 0,{_ass_time(sg['start'])},{_ass_time(sg['end'])},Default,,0,0,0,,{text}")
+    return header + "\n".join(lines) + "\n"
+
+
+def build_srt(segments_fa):
+    return "\n\n".join(
+        f"{i + 1}\n{_srt_time(sg['start'])} --> {_srt_time(sg['end'])}\n{sg['text']}"
+        for i, sg in enumerate(segments_fa)
+    ) + "\n"
+
+
+def transcribe_and_translate(job, video_path: Path, info: dict):
+    send_stage(job, "🎙️ <b>در حال ساخت زیرنویس فارسی خودکار...</b>\n🔊 استخراج صدای فیلم")
+    audio = WORK / "sub_audio.mp3"
+    r = subprocess.run(
+        ["ffmpeg", "-y", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000",
+         "-b:a", "32k", str(audio)],
+        capture_output=True, text=True, timeout=600, errors="replace")
+    if r.returncode != 0 or not audio.exists():
+        raise SubtitleError("audio_extract_failed")
+
+    chunk_dir = WORK / "sub_chunks"
+    chunk_dir.mkdir(exist_ok=True)
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", str(audio), "-f", "segment", "-segment_time", "600",
+         "-c", "copy", str(chunk_dir / "chunk_%03d.mp3")],
+        capture_output=True, timeout=300)
+    chunks = sorted(chunk_dir.glob("chunk_*.mp3")) or [audio]
+    dur = float(info.get("duration") or 0)
+
+    def one_chunk(idx_path):
+        idx, path = idx_path
+        offset = idx * 600.0
+        chunk_dur = min(600.0, max(1.0, dur - offset)) if dur else 600.0
+        data = _ai_post("/ai/transcribe?language=en",
+                        data=path.read_bytes(),
+                        headers={"Content-Type": "audio/mpeg",
+                                 "X-Audio-Duration": str(chunk_dur),
+                                 "X-Audio-Language": "en"},
+                        timeout=300)
+        return [{"start": float(sg["start"]) + offset, "end": float(sg["end"]) + offset,
+                 "text": sg["text"]} for sg in data.get("segments") or []]
+
+    send_stage(job, "🎙️ <b>در حال ساخت زیرنویس فارسی خودکار...</b>\n🧠 تشخیص گفتار انگلیسی")
+    segments = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for part in pool.map(one_chunk, list(enumerate(chunks))):
+            segments += part
+    segments = clean_segments(segments)
+    if not segments:
+        raise SubtitleError("no_speech")
+
+    send_stage(job, "🎙️ <b>در حال ساخت زیرنویس فارسی خودکار...</b>\n🌐 ترجمه به فارسی")
+    fa_texts = []
+    for i in range(0, len(segments), 40):
+        batch = [sg["text"] for sg in segments[i:i + 40]]
+        data = _ai_post("/ai/translate", json={"texts": batch}, timeout=300)
+        got = data.get("texts") or []
+        if len(got) != len(batch):
+            raise SubtitleError("translate_count_mismatch")
+        fa_texts += [str(t).strip() or batch[k] for k, t in enumerate(got)]
+    return [{**sg, "text": fa} for sg, fa in zip(segments, fa_texts)]
+
+
+def burn_hardsub(job, video_path: Path, info: dict):
+    """Returns (hardsubbed_path, srt_path). Raises SubtitleError on failure."""
+    segments_fa = transcribe_and_translate(job, video_path, info)
+    ass_path = WORK / "subs_fa.ass"
+    ass_path.write_text(build_ass(segments_fa), encoding="utf-8")
+    srt_path = WORK / f"{video_path.stem}_fa.srt"
+    srt_path.write_text(build_srt(segments_fa), encoding="utf-8")
+
+    send_stage(job, "🎙️ <b>در حال چسباندن زیرنویس فارسی روی فیلم...</b>")
+    out = WORK / f"{video_path.stem}_hardsub.mp4"
+    fonts_dir = "/usr/share/fonts/truetype/vazirmatn"
+    vf = f"subtitles={ass_path.name}"
+    if os.path.isdir(fonts_dir):
+        vf += f":fontsdir={fonts_dir}"
+    for audio_args in (["-c:a", "copy"], ["-c:a", "aac", "-b:a", "160k"]):
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(video_path), "-vf", vf,
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+             *audio_args, "-movflags", "+faststart", str(out)],
+            capture_output=True, text=True, timeout=3600, errors="replace", cwd=str(WORK))
+        if r.returncode == 0 and out.exists() and out.stat().st_size > 0:
+            return out, srt_path
+    raise SubtitleError("burn_failed")
 
 # ---------------- Upload to Telegram ----------------
 async def upload_media(job, files):
     app = Client("bot_session", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
     await app.start()
-    rename_kb = InlineKeyboardMarkup([[InlineKeyboardButton("✏️ تغییر نام", callback_data="rename_post")]])
+    rename_kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("✏️ تغییر کپشن", callback_data="rename_post")]])
+    opts = job.get("opts") or {}
+    single = len(files) == 1
     try:
         for fpath in files:
-            display_name = (job.get("custom_name") if len(files) == 1 and job.get("custom_name") else fpath.stem)
+            custom_name = job.get("custom_name") if single else ""
+            display_name = custom_name or fpath.stem
+            # display stem without a known extension
+            if os.path.splitext(display_name)[1].lower() in KNOWN_EXT:
+                display_name = os.path.splitext(display_name)[0]
             ext = fpath.suffix.lower()
 
             if ext in VIDEO_EXT:
-                edit_progress(job["chat_id"], job["msg_id"], display_name,
-                              "🖼 در حال ساخت تامبنیل ۱۵تایی...", 0, fpath.stat().st_size, 0)
                 info = probe_video(fpath)
-                sheet_path, cover_thumb = make_contact_sheet(fpath, info, display_name)
+                srt_path = None
 
-                await app.send_photo(
-                    chat_id=job["chat_id"],
-                    photo=str(sheet_path),
-                    caption=f"🎬 <b>{display_name}</b>\n⏱ {fmt_time(info['duration'])} | 📐 {info['width']}x{info['height']} | 📦 {human_size(info['size'])}",
-                )
+                # 🎙️ optional auto Persian hardsub (free only; failure keeps original)
+                if single and opts.get("subtitle"):
+                    try:
+                        fpath, srt_path = burn_hardsub(job, fpath, info)
+                        info = probe_video(fpath)
+                    except Exception as e:
+                        reason = str(e)
+                        if reason == "quota":
+                            notify(job, "⚠️ <b>سقف رایگان روزانه زیرنویس خودکار تمام شده است.</b>\n"
+                                        "🎬 فیلم اصلی بدون زیرنویس ارسال می‌شود؛ فردا دوباره امتحان کنید.")
+                        elif reason == "ai_binding_missing":
+                            notify(job, "⚠️ <b>زیرنویس خودکار فعال نیست</b> (بایندینگ AI کلودفلر تنظیم نشده).\n"
+                                        "🎬 فیلم اصلی بدون زیرنویس ارسال می‌شود.")
+                        else:
+                            notify(job, "⚠️ <b>ساخت زیرنویس فارسی ناموفق بود.</b>\n"
+                                        "🎬 فیلم اصلی بدون زیرنویس ارسال می‌شود.")
+                        srt_path = None
+
+                # 🖼️ 30-frame contact sheet + default thumb
+                sheet_path, thumb_path = None, None
+                try:
+                    send_stage(job, "🖼️ <b>در حال ساخت تامبنیل ۳۰تایی...</b>")
+                    info["size"] = fpath.stat().st_size
+                    sheet_path, thumb_path = make_contact_sheet(fpath, info, display_name)
+                except Exception:
+                    sheet_path, thumb_path = None, None
+
+                # 🖼️ custom cover (pre-upload)
+                cover_path = None
+                if single and job.get("cover_file_id"):
+                    try:
+                        send_stage(job, "🖼️ <b>در حال آماده‌سازی کاور فیلم...</b>")
+                        cover_path, thumb_path = download_custom_cover(job["cover_file_id"])
+                    except Exception:
+                        cover_path = None
+                        notify(job, "⚠️ آماده‌سازی کاور ناموفق بود؛ از کاور خودکار فیلم استفاده می‌شود.")
+
+                # 🎞️ 15s teaser (failure must not lose the main film)
+                teaser_path = None
+                try:
+                    send_stage(job, "🎞️ <b>در حال ساخت تیزر ۱۵ ثانیه‌ای...</b>")
+                    teaser_path = make_teaser(fpath, info)
+                except Exception:
+                    teaser_path = None
+
+                # ✏️ true filename before upload
+                fpath = rename_for_upload(fpath, custom_name)
+                display_name = fpath.stem
+                info["size"] = fpath.stat().st_size
+                cap_name = html.escape(display_name)
+
+                if sheet_path and sheet_path.exists():
+                    await app.send_photo(
+                        chat_id=job["chat_id"],
+                        photo=str(sheet_path),
+                        caption=(f"🖼️ <b>{cap_name}</b>\n"
+                                 f"⏱ {fmt_ts(info['duration'])} | 📐 {info['width']}x{info['height']} | "
+                                 f"📦 {human_size(info['size'])}"),
+                    )
+
+                if teaser_path and teaser_path.exists():
+                    try:
+                        tinfo = probe_video(teaser_path)
+                        await app.send_video(
+                            chat_id=job["chat_id"],
+                            video=str(teaser_path),
+                            caption=f"🎞️ <b>تیزر {cap_name}</b>",
+                            duration=int(tinfo["duration"]),
+                            width=tinfo["width"],
+                            height=tinfo["height"],
+                            thumb=str(thumb_path) if thumb_path and Path(thumb_path).exists() else None,
+                            supports_streaming=True,
+                        )
+                    except Exception:
+                        pass  # teaser is a bonus; never block the main film
 
                 t0 = time.time()
                 last_ui = [0.0]
@@ -780,25 +1260,45 @@ async def upload_media(job, files):
                         hook("/hook/hb", {"status": "uploading"})
                         last_ui[0] = now
 
-                await app.send_video(
+                send_kwargs = dict(
                     chat_id=job["chat_id"],
                     video=str(fpath),
-                    caption=f"🎬 <b>{display_name}</b>",
+                    caption=f"🎬 <b>{cap_name}</b>",
                     duration=int(info["duration"]),
                     width=info["width"],
                     height=info["height"],
-                    thumb=str(cover_thumb) if cover_thumb and cover_thumb.exists() else None,
+                    thumb=str(thumb_path) if thumb_path and Path(thumb_path).exists() else None,
                     supports_streaming=True,
                     reply_markup=rename_kb,
                     progress=prog,
                 )
+                # video_cover only when the installed pyrofork supports it
+                if cover_path and Path(cover_path).exists():
+                    try:
+                        if "video_cover" in inspect.signature(app.send_video).parameters:
+                            send_kwargs["video_cover"] = str(cover_path)
+                    except (TypeError, ValueError):
+                        pass
+                await app.send_video(**send_kwargs)
+
+                if srt_path and Path(srt_path).exists():
+                    try:
+                        await app.send_document(
+                            chat_id=job["chat_id"], document=str(srt_path),
+                            caption="🎙️ زیرنویس فارسی (فایل SRT)")
+                    except Exception:
+                        pass
             elif ext in AUDIO_EXT:
-                await app.send_audio(chat_id=job["chat_id"], audio=str(fpath), caption=f"🎵 <b>{display_name}</b>", reply_markup=rename_kb)
+                fpath = rename_for_upload(fpath, custom_name)
+                await app.send_audio(chat_id=job["chat_id"], audio=str(fpath),
+                                     caption=f"🎵 <b>{html.escape(fpath.stem)}</b>",
+                                     reply_markup=rename_kb)
             else:
-                await app.send_document(chat_id=job["chat_id"], document=str(fpath), caption=display_name, reply_markup=rename_kb)
+                fpath = rename_for_upload(fpath, custom_name)
+                await app.send_document(chat_id=job["chat_id"], document=str(fpath),
+                                        caption=html.escape(fpath.name), reply_markup=rename_kb)
     finally:
         await app.stop()
-
 
 def main():
     res = hook("/hook/start", {"run_id": RUN_ID})
@@ -826,7 +1326,7 @@ def main():
         asyncio.run(upload_media(job, files))
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
-            json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": "✅ دانلود و آپلود با موفقیت انجام شد!"},
+            json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": "✅🎉 دانلود و آپلود با موفقیت انجام شد!"},
             timeout=15,
         )
         hook("/hook/done", {})
