@@ -692,8 +692,17 @@ def probe_video(path: Path):
     h = int(vstream.get("height") or 720)
     vcodec = (vstream.get("codec_name") or "H264").upper()
     acodec = (astream.get("codec_name") or "AAC").upper()
+    fps = 30.0
+    try:
+        num, den = (vstream.get("avg_frame_rate") or "30/1").split("/")
+        fps = float(num) / max(1.0, float(den))
+    except Exception:
+        pass
     return {"duration": dur, "width": w, "height": h, "vcodec": vcodec, "acodec": acodec,
-            "size": path.stat().st_size, "has_audio": bool(astream)}
+            "size": path.stat().st_size, "has_audio": bool(astream),
+            "fps": fps if 1 <= fps <= 120 else 30.0,
+            "sample_rate": int(astream.get("sample_rate") or 48000),
+            "channels": int(astream.get("channels") or 2)}
 
 
 def load_font(size, bold=False, black=False):
@@ -969,6 +978,65 @@ def _asset_video(name):
     return out
 
 
+def process_branding_fast(video_path: Path, info: dict, opts: dict):
+    """Intro/outro only: encode just the short segments to match the film,
+    then stream-copy concat. Film quality/size untouched, very fast."""
+    if info.get("vcodec") != "H264" or (info.get("has_audio") and info.get("acodec") != "AAC"):
+        return None
+    w = int(info.get("width") or 854); h = int(info.get("height") or 480)
+    w -= w % 2; h -= h % 2
+    fps = info.get("fps") or 30.0
+    sr = info.get("sample_rate") or 48000
+    ch = info.get("channels") or 2
+    def segment(asset_name, out_name):
+        src = _asset_video(asset_name)
+        out = WORK / out_name
+        vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+              f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps},format=yuv420p,setsar=1")
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vf", vf,
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+               "-video_track_timescale", "30000",
+               "-c:a", "aac", "-ar", str(sr), "-ac", str(ch), "-b:a", "160k",
+               "-movflags", "+faststart", str(out)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, errors="replace")
+        if r.returncode != 0 or not out.exists():
+            raise RuntimeError("segment failed: " + (r.stderr or "")[-200:])
+        return out
+    parts = []
+    if opts.get("intro", True):
+        parts.append(segment("intro-janfada.b64", "seg_intro.mp4"))
+    # film remuxed (copy) to mp4 if needed
+    film_mp4 = WORK / "film_copy.mp4"
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(video_path),
+                        "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                        "-video_track_timescale", "30000",
+                        "-movflags", "+faststart", str(film_mp4)],
+                       capture_output=True, text=True, timeout=900, errors="replace")
+    if r.returncode != 0 or not film_mp4.exists() or film_mp4.stat().st_size == 0:
+        return None
+    parts.append(film_mp4)
+    if opts.get("outro", True):
+        parts.append(segment("outro-janfada.b64", "seg_outro.mp4"))
+    list_file = WORK / "concat.txt"
+    list_file.write_text("".join(f"file '{p}'\n" for p in parts))
+    out = WORK / f"{video_path.stem}_branded.mp4"
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+                        "-i", str(list_file), "-c", "copy",
+                        "-movflags", "+faststart", str(out)],
+                       capture_output=True, text=True, timeout=900, errors="replace")
+    if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        return None
+    # sanity: duration must cover film + segments
+    try:
+        got = probe_video(out)["duration"]
+        want = float(info.get("duration") or 0)
+        if want and got < want:
+            return None
+    except Exception:
+        return None
+    return out
+
+
 def process_branding(video_path: Path, info: dict, opts: dict):
     """Intro + watermarked film + outro in one re-encode pass."""
     w = int(info.get("width") or 854); h = int(info.get("height") or 480)
@@ -979,8 +1047,8 @@ def process_branding(video_path: Path, info: dict, opts: dict):
         base = (f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS")
         if watermark:
-            wm_w = max(90, int(w * 0.16))
-            parts.append(f"[WMIMG]scale={wm_w}:-2,format=rgba,colorchannelmixer=aa=0.55[wm]")
+            wm_w = max(90, int(w * 0.15))
+            parts.append(f"[WMIMG]scale={wm_w}:-2,format=rgba,colorchannelmixer=aa=0.92[wm]")
             parts.append(base + f"[base{label}]")
             parts.append(f"[base{label}][wm]overlay=W-w-14:H-h-14[v{label}]")
         else:
@@ -994,9 +1062,9 @@ def process_branding(video_path: Path, info: dict, opts: dict):
     inputs += ["-i", str(video_path)]; idx += 1
     wm_idx = None
     if opts.get("watermark", True):
-        cover_asset = Path(__file__).resolve().parent.parent / "assets" / "janfada-cover.b64"
-        wm_img = WORK / "watermark.jpg"
-        wm_img.write_bytes(base64.b64decode(cover_asset.read_text().strip()))
+        wm_asset = Path(__file__).resolve().parent.parent / "assets" / "watermark-janfada.b64"
+        wm_img = WORK / "watermark.png"
+        wm_img.write_bytes(base64.b64decode(wm_asset.read_text().strip()))
         wm_idx = idx
         inputs += ["-loop", "1", "-i", str(wm_img)]; idx += 1
     # watermark label placeholder replaced after inputs known
@@ -1004,10 +1072,11 @@ def process_branding(video_path: Path, info: dict, opts: dict):
     if wm_idx is not None:
         base = (f"[{film_idx}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS")
-        wm_w = max(90, int(w * 0.16))
-        parts.append(f"[{wm_idx}:v]scale={wm_w}:-2,format=rgba,colorchannelmixer=aa=0.55[wm]")
+        wm_w = max(90, int(w * 0.15))
+        parts.append(f"[{wm_idx}:v]scale={wm_w}:-2,format=rgba,colorchannelmixer=aa=0.92[wm]")
         parts.append(base + "[filmbase]")
-        parts.append(f"[filmbase][wm]overlay=W-w-14:H-h-14:shortest=1[v{film_label}]")
+        pos = {"tl": "12:12", "tr": "W-w-12:12", "bl": "12:H-h-12", "br": "W-w-12:H-h-12"}.get(opts.get("wm_pos") or "tl", "12:12")
+        parts.append(f"[filmbase][wm]overlay={pos}:shortest=1[v{film_label}]")
     else:
         norm_video(film_idx, film_label)
     if info.get("has_audio"):
@@ -1025,7 +1094,7 @@ def process_branding(video_path: Path, info: dict, opts: dict):
     out = WORK / f"{video_path.stem}_branded.mp4"
     cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", graph,
            "-map", "[v]", "-map", "[a]",
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, errors="replace")
     if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
@@ -1346,7 +1415,10 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                                or opts.get("watermark", True)):
                     try:
                         send_stage(job, "🎬 <b>در حال افزودن اینترو، واترمارک و اوترو جانفدا...</b>")
-                        fpath = process_branding(fpath, info, opts)
+                        branded = None
+                        if not opts.get("watermark", True):
+                            branded = process_branding_fast(fpath, info, opts)
+                        fpath = branded or process_branding(fpath, info, opts)
                         info = probe_video(fpath)
                     except Exception:
                         notify(job, "⚠️ افزودن اینترو/اوترو ناموفق بود؛ فیلم بدون آن‌ها ارسال می‌شود.")

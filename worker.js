@@ -186,7 +186,7 @@ export class BotDO {
           title: p.title || 'Video',
           custom_name: p.custom_name || '',
           cover_file_id: p.cover_file_id || '',
-          opts: { format: opt.format, mode: opt.mode, subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false },
+          opts: { format: opt.format, mode: opt.mode, subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false, wm_pos: p.wm_pos || 'tl', wm_pos: p.wm_pos || 'tl' },
         });
         await this.updateQueuedMsg(j);
         await this.tick();
@@ -529,7 +529,7 @@ export class BotDO {
       `🎙️ <b>زیرنویس فارسی خودکار:</b> ${p.subtitle ? '🟢 روشن' : '🔴 خاموش'}\n` +
       `🎬 <b>اینترو جانفدا:</b> ${p.intro === false ? '🔴 خاموش' : '🟢 روشن'}\n` +
       `🏁 <b>اوترو جانفدا:</b> ${p.outro === false ? '🔴 خاموش' : '🟢 روشن'}\n` +
-      `💧 <b>واترمارک روی فیلم:</b> ${p.watermark === false ? '🔴 خاموش' : '🟢 روشن'}\n\n` +
+      `💧 <b>واترمارک روی فیلم:</b> ${p.watermark === false ? '🔴 خاموش' : '🟢 روشن — ' + ({ tl: 'بالا چپ', tr: 'بالا راست', bl: 'پایین چپ', br: 'پایین راست' }[p.wm_pos] || 'بالا چپ')}\n\n` +
       `📦 خروجی: تامبنیل ۳۰تایی 🖼️ + تیزر ۳۰ ثانیه‌ای 🎞️ + فیلم 🎬\n` +
       `👇 گزینه‌ها را تنظیم کنید و بعد شروع را بزنید:`
     );
@@ -560,11 +560,14 @@ export class BotDO {
           style: p.outro === false ? 'danger' : 'success',
         },
       ],
-      [{
-        text: `💧 واترمارک جانفدا روی فیلم: ${p.watermark === false ? '🔴 خاموش' : '🟢 روشن'}`,
-        callback_data: `opt:${p.id}:wm`,
-        style: p.watermark === false ? 'danger' : 'success',
-      }],
+      [
+        {
+          text: `💧 واترمارک: ${p.watermark === false ? '🔴 خاموش' : '🟢 روشن'}`,
+          callback_data: `opt:${p.id}:wm`,
+          style: p.watermark === false ? 'danger' : 'success',
+        },
+        { text: '⚙️ تنظیمات واترمارک', callback_data: `opt:${p.id}:wmset`, style: 'primary' },
+      ],
     ];
     if (p.cover_file_id || p.cover_mode === 'auto') {
       rows.push([{ text: '🗑️ حذف کاور', callback_data: `opt:${p.id}:coverdel`, style: 'danger' }]);
@@ -579,7 +582,7 @@ export class BotDO {
       id: randomHex(5), uid: String(uid), chat_id, msg_id: 0, kind, url, torrent_file_id,
       title: String(title || 'فیلم').slice(0, 180),
       custom_name: String(custom_name || '').slice(0, 180),
-      cover_file_id: '', cover_mode: 'auto', subtitle: false, intro: true, outro: true, watermark: false, created: Date.now(),
+      cover_file_id: '', cover_mode: 'auto', subtitle: false, intro: true, outro: true, watermark: true, wm_pos: 'tl', created: Date.now(),
     };
     const sent = await tg(this.env, 'sendMessage', {
       chat_id, parse_mode: 'HTML', text: this.optPanelText(p), reply_markup: this.optPanelKeyboard(p),
@@ -594,6 +597,26 @@ export class BotDO {
     await tg(this.env, 'editMessageText', {
       chat_id: p.chat_id, message_id: p.msg_id, parse_mode: 'HTML',
       text: this.optPanelText(p), reply_markup: this.optPanelKeyboard(p),
+    });
+  }
+
+  async editWmSettings(p) {
+    if (!p.msg_id) return;
+    const pos = p.wm_pos || 'tl';
+    const btn = (label, code) => ({
+      text: (p.watermark !== false && pos === code ? '✅ ' : '') + label,
+      callback_data: `opt:${p.id}:wm_${code}`,
+      style: p.watermark !== false && pos === code ? 'success' : 'primary',
+    });
+    await tg(this.env, 'editMessageText', {
+      chat_id: p.chat_id, message_id: p.msg_id, parse_mode: 'HTML',
+      text: '⚙️ <b>تنظیمات واترمارک جانفدا</b>\n\n💧 جای واترمارک روی فیلم را انتخاب کنید:',
+      reply_markup: { inline_keyboard: [
+        [btn('↖️ بالا چپ', 'tl'), btn('↗️ بالا راست', 'tr')],
+        [btn('↙️ پایین چپ', 'bl'), btn('↘️ پایین راست', 'br')],
+        [{ text: '🗑️ حذف واترمارک', callback_data: `opt:${p.id}:wm_del`, style: 'danger' }],
+        [{ text: '⬅️ برگشت', callback_data: `opt:${p.id}:wm_back`, style: 'primary' }],
+      ] },
     });
   }
 
@@ -690,6 +713,34 @@ export class BotDO {
       await this.editOptPanel(p);
       return;
     }
+    if (action === 'wmset') {
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id });
+      await this.editWmSettings(p);
+      return;
+    }
+    if (action.startsWith('wm_')) {
+      const code = action.slice(3);
+      if (code === 'back') {
+        await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id });
+        await this.editOptPanel(p);
+        return;
+      }
+      if (code === 'del') {
+        p.watermark = false;
+        this.savePending(p);
+        await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🗑️ واترمارک حذف شد' });
+        await this.editOptPanel(p);
+        return;
+      }
+      if (['tl', 'tr', 'bl', 'br'].includes(code)) {
+        p.watermark = true;
+        p.wm_pos = code;
+        this.savePending(p);
+        await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '✅ جای واترمارک تنظیم شد' });
+        await this.editWmSettings(p);
+        return;
+      }
+    }
     if (action === 'start') {
       const wait = this.getJSON(`wait:${uid}`, null);
       if (wait && wait.pid === pid) {
@@ -708,7 +759,7 @@ export class BotDO {
         const probeId = 'p' + randomHex(5);
         const probe = {
           id: probeId, site: p.kind, url: p.url, custom_name: p.custom_name || '',
-          cover_file_id: p.cover_file_id || '', cover_mode: p.cover_mode || '', subtitle: !!p.subtitle, intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false,
+          cover_file_id: p.cover_file_id || '', cover_mode: p.cover_mode || '', subtitle: !!p.subtitle, intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false, wm_pos: p.wm_pos || 'tl',
           chat_id: chatId, msg_id: msgId, created: Date.now(), options: [],
         };
         this.saveProbe(probe);
@@ -725,7 +776,7 @@ export class BotDO {
         kind: p.kind, chat_id: chatId, msg_id: msgId, url: p.url || '',
         torrent_file_id: p.torrent_file_id || '', title: p.title || 'فیلم',
         custom_name: p.custom_name || '', cover_file_id: p.cover_file_id || '',
-        opts: { subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false },
+        opts: { subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false, wm_pos: p.wm_pos || 'tl', wm_pos: p.wm_pos || 'tl' },
       });
       await this.updateQueuedMsg(j);
       await this.tick();
