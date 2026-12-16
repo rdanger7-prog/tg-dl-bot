@@ -962,6 +962,36 @@ def make_teaser(video_path: Path, info: dict):
     return out
 
 
+def prepend_intro(video_path: Path, info: dict):
+    """Prepend the 3s janfada intro, normalized to the film's size/fps."""
+    asset = Path(__file__).resolve().parent.parent / "assets" / "intro-janfada.b64"
+    intro = WORK / "intro.mp4"
+    intro.write_bytes(base64.b64decode(asset.read_text().strip()))
+    w = int(info.get("width") or 854); h = int(info.get("height") or 480)
+    w -= w % 2; h -= h % 2
+    out = WORK / f"{video_path.stem}_intro.mp4"
+    graph = (
+        f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
+        f"fps=30,format=yuv420p,setpts=PTS-STARTPTS[v0];"
+        f"[1:v]scale={w}:{h},fps=30,format=yuv420p,setpts=PTS-STARTPTS[v1];"
+        f"[0:a]aresample=48000,asetpts=PTS-STARTPTS[a0];"
+        + ("[1:a]aresample=48000,asetpts=PTS-STARTPTS[a1];" if info.get("has_audio")
+           else "[2:a]aresample=48000,asetpts=PTS-STARTPTS[a1];")
+        + "[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
+    )
+    cmd = ["ffmpeg", "-y", "-i", str(intro), "-i", str(video_path)]
+    if not info.get("has_audio"):
+        cmd += ["-f", "lavfi", "-t", str(max(1.0, float(info.get("duration") or 60))),
+                "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+    cmd += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, errors="replace")
+    if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        raise RuntimeError("intro concat failed: " + (r.stderr or "")[-300:])
+    return out
+
+
 # ---------------- Auto Persian Hardsub (free Workers AI only) ----------------
 class SubtitleError(RuntimeError):
     pass
@@ -1222,6 +1252,15 @@ async def upload_media(job, files):
                         teaser_path = make_teaser(fpath, info)
                     except Exception:
                         teaser_path = None
+
+                # 🎬 janfada intro (optional, default on)
+                if single and opts.get("intro", True):
+                    try:
+                        send_stage(job, "🎬 <b>در حال چسباندن اینترو جانفدا...</b>")
+                        fpath = prepend_intro(fpath, info)
+                        info = probe_video(fpath)
+                    except Exception:
+                        notify(job, "⚠️ چسباندن اینترو ناموفق بود؛ فیلم بدون اینترو ارسال می‌شود.")
 
                 # ✏️ true filename before upload
                 fpath = rename_for_upload(fpath, custom_name)
