@@ -761,19 +761,50 @@ export class BotDO {
     const texts = Array.isArray(d.texts) ? d.texts.slice(0, 40).map((t) => String(t || '').slice(0, 1000)) : [];
     if (!texts.length) return json({ ok: true, texts: [] });
     const inChars = texts.reduce((a, t) => a + t.length, 0);
-    const estTokens = (inChars + inChars * 1.2) / 3; // rough in+out token estimate
-    const estimate = Math.ceil((estTokens / 1e6) * M2M100_NEURONS_PER_M_TOKENS);
+    // Llama 3.3 70B: 26,668 neurons/M input tokens, 204,805/M output tokens.
+    const estInTokens = inChars / 3 + 220;
+    const estOutTokens = inChars / 2.2;
+    const estimate = Math.ceil((estInTokens / 1e6) * 26668 + (estOutTokens / 1e6) * 204805);
     if (!this.reserveNeurons(estimate)) {
       return json({ error: 'ai_quota', message: 'سقف رایگان روزانه زیرنویس خودکار تمام شده است.' }, 429);
     }
     try {
-      const out = await Promise.all(texts.map(async (text) => {
-        if (!text.trim()) return '';
-        const r = await this.env.AI.run('@cf/meta/m2m100-1.2b', {
-          text, source_lang: 'en', target_lang: 'fa',
-        });
-        return String(r?.translated_text || r?.text || r?.response || '').trim();
-      }));
+      const numbered = texts.map((t, i) => `${i + 1}. ${t.replace(/\s+/g, ' ').trim()}`).join('\n');
+      const r = await this.env.AI.run('@cf/meta/llama-3.3-70b-instruct-fp8-fast', {
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You translate English film subtitles into natural, colloquial spoken Persian (محاوره‌ای و خودمونی), ' +
+              'the way real people talk, never bookish or robotic. Keep slang, idioms and adult/body words accurate ' +
+              'and natural in Persian; do not censor, soften, or mistranslate them. Keep each line short like a subtitle. ' +
+              'Reply with ONLY the numbered translations, one per line, same numbers, nothing else.',
+          },
+          { role: 'user', content: numbered },
+        ],
+        max_tokens: 4096,
+        temperature: 0.3,
+      });
+      const raw = String(r?.response || '');
+      const out = new Array(texts.length).fill('');
+      for (const line of raw.split('\n')) {
+        const m = line.match(/^\s*(\d+)[.)\-]\s*(.+)$/);
+        if (m) {
+          const idx = Number(m[1]) - 1;
+          if (idx >= 0 && idx < texts.length) out[idx] = m[2].trim();
+        }
+      }
+      // Fallback per missing line: old m2m100 translator.
+      for (let i = 0; i < texts.length; i++) {
+        if (!out[i] && texts[i].trim()) {
+          try {
+            const fr = await this.env.AI.run('@cf/meta/m2m100-1.2b', {
+              text: texts[i], source_lang: 'en', target_lang: 'fa',
+            });
+            out[i] = String(fr?.translated_text || fr?.text || fr?.response || '').trim();
+          } catch { out[i] = texts[i]; }
+        }
+      }
       return json({ ok: true, texts: out });
     } catch (e) {
       this.refundNeurons(estimate);

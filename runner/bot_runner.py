@@ -923,7 +923,7 @@ def auto_cover_images():
 
 
 def make_teaser(video_path: Path, info: dict):
-    """30s GIF teaser: 5 clips x 6s from across the film, hard cuts (no fade/black)."""
+    """30s GIF teaser: 5 clips x 6s, hard cuts, kept under ~19MB."""
     dur = float(info.get("duration") or 0)
     if dur < 25:
         return None
@@ -931,24 +931,28 @@ def make_teaser(video_path: Path, info: dict):
     centers = [0.05, 0.25, 0.45, 0.65, 0.85]
     starts = [min(max(dur * c - clip / 2, 0.0), max(0.0, dur - clip)) for c in centers]
     out = WORK / f"{video_path.stem}_teaser.gif"
-    vparts = []
-    for i, st in enumerate(starts):
-        vparts.append(
-            f"[0:v]trim=start={st:.2f}:end={st + clip:.2f},setpts=PTS-STARTPTS,"
-            f"scale='min(560,iw)':-2:flags=lanczos,fps=24[v{i}]"
-        )
-    n = len(starts)
-    graph = ";".join(vparts + [
-        "".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0,split[s0][s1]",
-        "[s0]palettegen=max_colors=160:stats_mode=diff[pal]",
-        "[s1][pal]paletteuse=dither=bayer:bayer_scale=3[out]",
-    ])
-    cmd = ["ffmpeg", "-y", "-i", str(video_path), "-filter_complex", graph,
-           "-map", "[out]", "-loop", "0", str(out)]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, errors="replace")
-    if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-        raise RuntimeError("teaser gif failed: " + (r.stderr or "")[-300:])
-    return out
+    # (width, fps, colors) - step down until the GIF is under 19MB
+    for width, fps, colors in [(480, 18, 128), (432, 15, 96), (384, 12, 64)]:
+        vparts = []
+        for i, st in enumerate(starts):
+            vparts.append(
+                f"[0:v]trim=start={st:.2f}:end={st + clip:.2f},setpts=PTS-STARTPTS,"
+                f"scale='min({width},iw)':-2:flags=lanczos,fps={fps}[v{i}]"
+            )
+        n = len(starts)
+        graph = ";".join(vparts + [
+            "".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0,split[s0][s1]",
+            f"[s0]palettegen=max_colors={colors}:stats_mode=diff[pal]",
+            "[s1][pal]paletteuse=dither=none[out]",
+        ])
+        cmd = ["ffmpeg", "-y", "-i", str(video_path), "-filter_complex", graph,
+               "-map", "[out]", "-loop", "0", str(out)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, errors="replace")
+        if r.returncode == 0 and out.exists() and 0 < out.stat().st_size <= 19 * 1024 * 1024:
+            return out
+    if out.exists() and out.stat().st_size > 0:
+        return out
+    raise RuntimeError("teaser gif failed")
 
 
 # ---------------- Auto Persian Hardsub (free Workers AI only) ----------------
