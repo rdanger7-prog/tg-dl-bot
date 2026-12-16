@@ -919,7 +919,7 @@ def make_teaser(video_path: Path, info: dict):
     dur = float(info.get("duration") or 0)
     if dur < 25:
         return None
-    clip = 6.0 if dur >= 90 else max(2.0, dur / 5)
+    clip = min(6.0, max(2.0, dur / 5))
     centers = [0.05, 0.25, 0.45, 0.65, 0.85]
     starts = [min(max(dur * c - clip / 2, 0.0), max(0.0, dur - clip)) for c in centers]
     out = WORK / f"{video_path.stem}_teaser.gif"
