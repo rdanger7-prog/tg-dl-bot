@@ -12,10 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system tools & Persian font
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq aria2 ffmpeg fonts-vazirmatn || sudo apt-get install -y -qq aria2 ffmpeg fonts-dejavu-core
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-tgdl-v1
 
       - name: Install Deno (for YouTube)
         if: contains(fromJSON('["yt","tw","mprobe"]'), github.event.client_payload.kind)
@@ -23,9 +24,28 @@ jobs:
         with:
           deno-version: v2.x
 
-      - name: Install Python dependencies
+      # System tools and Python deps install in parallel, and only the
+      # packages this job kind actually needs (yt-dlp / telethon are heavy).
+      - name: Install tools & Python dependencies (parallel)
+        env:
+          KIND: ${{ github.event.client_payload.kind }}
         run: |
-          python3 -m pip install -q -U pyrofork tgcrypto telethon pillow arabic-reshaper python-bidi requests "yt-dlp[default]"
+          (
+            pkgs="fonts-vazirmatn"
+            command -v aria2 >/dev/null || pkgs="$pkgs aria2"
+            command -v ffmpeg >/dev/null || pkgs="$pkgs ffmpeg"
+            sudo apt-get install -y -qq --no-install-recommends $pkgs \
+              || (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $pkgs) \
+              || sudo apt-get install -y -qq --no-install-recommends aria2 ffmpeg fonts-dejavu-core
+          ) &
+          APT_PID=$!
+          pip_pkgs="pyrofork tgcrypto pillow arabic-reshaper python-bidi requests"
+          case "$KIND" in
+            yt|tw|mprobe) pip_pkgs="$pip_pkgs yt-dlp[default]" ;;
+            tolink) pip_pkgs="$pip_pkgs telethon" ;;
+          esac
+          python3 -m pip install -q $pip_pkgs
+          wait $APT_PID
 
       - name: Run downloader
         env:
