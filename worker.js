@@ -259,7 +259,7 @@ export class BotDO {
           '🚀 <b>سلام! به ربات همه‌کاره دانلودر خوش آمدید.</b>\n\n' +
           '📥 <b>لینک مستقیم:</b>\n' +
           '• لینک بفرستید؛ قبل از دانلود پنل گزینه‌ها می‌آید: <b>✏️ نام فیلم، 🖼️ کاور، 🎙️ زیرنویس فارسی خودکار</b>\n' +
-          '• خروجی: <b>تامبنیل ۳۰تایی + تیزر ۱۵ ثانیه‌ای + ویدیو</b>\n\n' +
+          '• خروجی: <b>تامبنیل ۳۰تایی + تیزر گیف ۲۰ ثانیه‌ای + ویدیو</b>\n\n' +
           '🎬 <b>یوتیوب و ایکس (توییتر):</b>\n' +
           '• لینک ویدیو را بفرستید، گزینه‌ها را تنظیم کنید و بعد کیفیت را با <b>حجم دقیق</b> انتخاب کنید.\n\n' +
           '🧲 <b>تورنت:</b>\n' +
@@ -379,7 +379,7 @@ export class BotDO {
       this.savePending(pending);
       this.setKV(`wait:${uid}`, '');
       await tg(this.env, 'sendMessage', { chat_id: chatId, text: `✅ اسم فیلم تنظیم شد: <b>${escHtml(pending.custom_name)}</b>`, parse_mode: 'HTML' });
-      await this.editOptPanel(pending);
+      await this.resendOptPanel(pending);
       return true;
     }
 
@@ -403,7 +403,7 @@ export class BotDO {
       this.savePending(pending);
       this.setKV(`wait:${uid}`, '');
       await tg(this.env, 'sendMessage', { chat_id: chatId, text: '✅ کاور فیلم تنظیم شد 🖼️' });
-      await this.editOptPanel(pending);
+      await this.resendOptPanel(pending);
       return true;
     }
 
@@ -526,7 +526,7 @@ export class BotDO {
       `✏️ <b>اسم فیلم:</b> ${p.custom_name ? `<code>${escHtml(p.custom_name)}</code>` : '<i>پیش‌فرض</i>'}\n` +
       `🖼️ <b>کاور فیلم:</b> ${p.cover_file_id ? '✅ تنظیم شده' : '<i>خودکار از فیلم</i>'}\n` +
       `🎙️ <b>زیرنویس فارسی خودکار:</b> ${p.subtitle ? '🟢 روشن' : '🔴 خاموش'}\n\n` +
-      `📦 خروجی: تامبنیل ۳۰تایی 🖼️ + تیزر ۱۵ ثانیه‌ای 🎞️ + فیلم 🎬\n` +
+      `📦 خروجی: تامبنیل ۳۰تایی 🖼️ + تیزر گیف ۲۰ ثانیه‌ای 🎞️ + فیلم 🎬\n` +
       `👇 گزینه‌ها را تنظیم کنید و بعد شروع را بزنید:`
     );
   }
@@ -573,6 +573,14 @@ export class BotDO {
       chat_id: p.chat_id, message_id: p.msg_id, parse_mode: 'HTML',
       text: this.optPanelText(p), reply_markup: this.optPanelKeyboard(p),
     });
+  }
+
+  async resendOptPanel(p) {
+    const sent = await tg(this.env, 'sendMessage', {
+      chat_id: p.chat_id, parse_mode: 'HTML',
+      text: this.optPanelText(p), reply_markup: this.optPanelKeyboard(p),
+    });
+    if (sent.ok && sent.result) { p.msg_id = sent.result.message_id; this.savePending(p); }
   }
 
   async handleOptCallback(cq, uid, chatId, msgId, data) {
@@ -631,6 +639,13 @@ export class BotDO {
       return;
     }
     if (action === 'start') {
+      const wait = this.getJSON(`wait:${uid}`, null);
+      if (wait && wait.pid === pid) {
+        return tg(this.env, 'answerCallbackQuery', {
+          callback_query_id: cq.id, show_alert: true,
+          text: '✏️ اول اسم/کاور را بفرستید یا /cancel بزنید، بعد شروع دانلود را بزنید.',
+        });
+      }
       this.dropPending(pid);
       await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🚀 شروع شد!' });
       if (p.kind === 'yt' || p.kind === 'tw') {

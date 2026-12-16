@@ -809,11 +809,6 @@ def make_contact_sheet(video_path: Path, info: dict, display_title: str):
         draw.text((x + wd / 2, 116), m, font=meta_font, fill=(235, 240, 255), anchor="mm")
         x += wd + 10
 
-    badge = shape_text("پیش‌نمایش ۳۰ فریمی")
-    b = draw.textbbox((0, 0), badge, font=badge_font)
-    bw = b[2] - b[0] + 36
-    draw.rounded_rectangle([margin, 48, margin + bw, 94], 23, fill=(14, 165, 233, 255))
-    draw.text((margin + bw / 2, 71), badge, font=badge_font, fill=(255, 255, 255), anchor="mm")
 
     for i in range(count):
         r, c = divmod(i, cols)
@@ -920,45 +915,31 @@ def download_custom_cover(file_id):
 
 
 def make_teaser(video_path: Path, info: dict):
-    """15s teaser: 5 clips from across the film, fades, original audio, <=720p."""
+    """20s GIF teaser: 5 clips x 4s from across the film, hard cuts (no fade/black)."""
     dur = float(info.get("duration") or 0)
-    if dur < 20:
+    if dur < 25:
         return None
-    clip = 3.0 if dur >= 45 else 2.0
+    clip = 4.0 if dur >= 60 else max(2.0, dur / 5)
     centers = [0.05, 0.25, 0.45, 0.65, 0.85]
     starts = [min(max(dur * c - clip / 2, 0.0), max(0.0, dur - clip)) for c in centers]
-    fade = 0.25
-    out = WORK / f"{video_path.stem}_teaser.mp4"
-
-    vparts, aparts = [], []
+    out = WORK / f"{video_path.stem}_teaser.gif"
+    vparts = []
     for i, st in enumerate(starts):
         vparts.append(
             f"[0:v]trim=start={st:.2f}:end={st + clip:.2f},setpts=PTS-STARTPTS,"
-            f"scale=-2:'min(720,ih)',fps=30,format=yuv420p,"
-            f"fade=t=in:st=0:d={fade},fade=t=out:st={clip - fade:.2f}:d={fade}[v{i}]"
+            f"scale='min(640,iw)':-2:flags=lanczos,fps=12[v{i}]"
         )
-        if info.get("has_audio"):
-            aparts.append(
-                f"[0:a]atrim=start={st:.2f}:end={st + clip:.2f},asetpts=PTS-STARTPTS,"
-                f"aresample=48000,afade=t=in:st=0:d={fade},afade=t=out:st={clip - fade:.2f}:d={fade}[a{i}]"
-            )
     n = len(starts)
-    if info.get("has_audio"):
-        graph = ";".join(vparts + aparts +
-                         ["".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[v][a]"])
-        cmd = ["ffmpeg", "-y", "-i", str(video_path), "-filter_complex", graph,
-               "-map", "[v]", "-map", "[a]"]
-    else:
-        graph = ";".join(vparts +
-                         ["".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]"])
-        cmd = ["ffmpeg", "-y", "-i", str(video_path),
-               "-f", "lavfi", "-t", f"{clip * n:.2f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-               "-filter_complex", graph, "-map", "[v]", "-map", "1:a"]
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
+    graph = ";".join(vparts + [
+        "".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0,split[s0][s1]",
+        "[s0]palettegen=max_colors=192:stats_mode=diff[pal]",
+        "[s1][pal]paletteuse=dither=bayer:bayer_scale=3[out]",
+    ])
+    cmd = ["ffmpeg", "-y", "-i", str(video_path), "-filter_complex", graph,
+           "-map", "[out]", "-loop", "0", str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, errors="replace")
     if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-        raise RuntimeError("teaser ffmpeg failed: " + (r.stderr or "")[-300:])
+        raise RuntimeError("teaser gif failed: " + (r.stderr or "")[-300:])
     return out
 
 
@@ -1158,9 +1139,11 @@ async def upload_media(job, files):
     rename_kb = InlineKeyboardMarkup(
         [[InlineKeyboardButton("✏️ تغییر کپشن", callback_data="rename_post")]])
     opts = job.get("opts") or {}
-    single = len(files) == 1
+    videos = [f for f in files if f.suffix.lower() in VIDEO_EXT]
+    main_file = max(videos, key=lambda f: f.stat().st_size) if videos else (files[0] if files else None)
     try:
         for fpath in files:
+            single = fpath == main_file
             custom_name = job.get("custom_name") if single else ""
             display_name = custom_name or fpath.stem
             # display stem without a known extension
@@ -1211,11 +1194,12 @@ async def upload_media(job, files):
 
                 # 🎞️ 15s teaser (failure must not lose the main film)
                 teaser_path = None
-                try:
-                    send_stage(job, "🎞️ <b>در حال ساخت تیزر ۱۵ ثانیه‌ای...</b>")
-                    teaser_path = make_teaser(fpath, info)
-                except Exception:
-                    teaser_path = None
+                if single:
+                    try:
+                        send_stage(job, "🎞️ <b>در حال ساخت تیزر گیف ۲۰ ثانیه‌ای...</b>")
+                        teaser_path = make_teaser(fpath, info)
+                    except Exception:
+                        teaser_path = None
 
                 # ✏️ true filename before upload
                 fpath = rename_for_upload(fpath, custom_name)
@@ -1234,16 +1218,10 @@ async def upload_media(job, files):
 
                 if teaser_path and teaser_path.exists():
                     try:
-                        tinfo = probe_video(teaser_path)
-                        await app.send_video(
+                        await app.send_animation(
                             chat_id=job["chat_id"],
-                            video=str(teaser_path),
+                            animation=str(teaser_path),
                             caption=f"🎞️ <b>تیزر {cap_name}</b>",
-                            duration=int(tinfo["duration"]),
-                            width=tinfo["width"],
-                            height=tinfo["height"],
-                            thumb=str(thumb_path) if thumb_path and Path(thumb_path).exists() else None,
-                            supports_streaming=True,
                         )
                     except Exception:
                         pass  # teaser is a bonus; never block the main film
