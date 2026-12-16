@@ -962,34 +962,122 @@ def make_teaser(video_path: Path, info: dict):
     return out
 
 
-def prepend_intro(video_path: Path, info: dict):
-    """Prepend the 3s janfada intro, normalized to the film's size/fps."""
-    asset = Path(__file__).resolve().parent.parent / "assets" / "intro-janfada.b64"
-    intro = WORK / "intro.mp4"
-    intro.write_bytes(base64.b64decode(asset.read_text().strip()))
+def _asset_video(name):
+    asset = Path(__file__).resolve().parent.parent / "assets" / name
+    out = WORK / name.replace(".b64", ".mp4")
+    out.write_bytes(base64.b64decode(asset.read_text().strip()))
+    return out
+
+
+def process_branding(video_path: Path, info: dict, opts: dict):
+    """Intro + watermarked film + outro in one re-encode pass."""
     w = int(info.get("width") or 854); h = int(info.get("height") or 480)
     w -= w % 2; h -= h % 2
-    out = WORK / f"{video_path.stem}_intro.mp4"
-    graph = (
-        f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
-        f"fps=30,format=yuv420p,setpts=PTS-STARTPTS[v0];"
-        f"[1:v]scale={w}:{h},fps=30,format=yuv420p,setpts=PTS-STARTPTS[v1];"
-        f"[0:a]aresample=48000,asetpts=PTS-STARTPTS[a0];"
-        + ("[1:a]aresample=48000,asetpts=PTS-STARTPTS[a1];" if info.get("has_audio")
-           else "[2:a]aresample=48000,asetpts=PTS-STARTPTS[a1];")
-        + "[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
-    )
-    cmd = ["ffmpeg", "-y", "-i", str(intro), "-i", str(video_path)]
-    if not info.get("has_audio"):
-        cmd += ["-f", "lavfi", "-t", str(max(1.0, float(info.get("duration") or 60))),
-                "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
-    cmd += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
-            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)]
+    inputs, parts, segs = [], [], []
+    idx = 0
+    def norm_video(i, label, watermark=False):
+        base = (f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS")
+        if watermark:
+            wm_w = max(90, int(w * 0.16))
+            parts.append(f"[WMIMG]scale={wm_w}:-2,format=rgba,colorchannelmixer=aa=0.55[wm]")
+            parts.append(base + f"[base{label}]")
+            parts.append(f"[base{label}][wm]overlay=W-w-14:H-h-14[v{label}]")
+        else:
+            parts.append(base + f"[v{label}]")
+    def norm_audio(i, label):
+        parts.append(f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,aresample=48000,asetpts=PTS-STARTPTS[a{label}]")
+    if opts.get("intro", True):
+        inputs += ["-i", str(_asset_video("intro-janfada.b64"))]
+        norm_video(idx, len(segs)); norm_audio(idx, len(segs)); segs.append(len(segs)); idx += 1
+    film_idx = idx
+    inputs += ["-i", str(video_path)]; idx += 1
+    wm_idx = None
+    if opts.get("watermark", True):
+        cover_asset = Path(__file__).resolve().parent.parent / "assets" / "janfada-cover.b64"
+        wm_img = WORK / "watermark.jpg"
+        wm_img.write_bytes(base64.b64decode(cover_asset.read_text().strip()))
+        wm_idx = idx
+        inputs += ["-loop", "1", "-i", str(wm_img)]; idx += 1
+    # watermark label placeholder replaced after inputs known
+    film_label = len(segs)
+    if wm_idx is not None:
+        base = (f"[{film_idx}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS")
+        wm_w = max(90, int(w * 0.16))
+        parts.append(f"[{wm_idx}:v]scale={wm_w}:-2,format=rgba,colorchannelmixer=aa=0.55[wm]")
+        parts.append(base + "[filmbase]")
+        parts.append(f"[filmbase][wm]overlay=W-w-14:H-h-14:shortest=1[v{film_label}]")
+    else:
+        norm_video(film_idx, film_label)
+    if info.get("has_audio"):
+        norm_audio(film_idx, film_label)
+    else:
+        inputs += ["-f", "lavfi", "-t", str(max(1.0, float(info.get("duration") or 60))),
+                   "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        norm_audio(idx, film_label); idx += 1
+    segs.append(film_label)
+    if opts.get("outro", True):
+        inputs += ["-i", str(_asset_video("outro-janfada.b64"))]
+        norm_video(idx, len(segs)); norm_audio(idx, len(segs)); segs.append(len(segs)); idx += 1
+    graph = ";".join(parts + [
+        "".join(f"[v{i}][a{i}]" for i in segs) + f"concat=n={len(segs)}:v=1:a=1[v][a]"])
+    out = WORK / f"{video_path.stem}_branded.mp4"
+    cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", graph,
+           "-map", "[v]", "-map", "[a]",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+           "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, errors="replace")
     if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-        raise RuntimeError("intro concat failed: " + (r.stderr or "")[-300:])
+        raise RuntimeError("branding failed: " + (r.stderr or "")[-300:])
     return out
+
+
+def make_download_link(job, fpath: Path, store_chat, link_hours):
+    """Chunk-upload the finished film to the store channel and send a direct link."""
+    if not store_chat:
+        return
+    size = fpath.stat().st_size
+    n = max(1, math.ceil(size / CHUNK))
+    out = [None] * n
+    def send_chunk(i):
+        with open(fpath, "rb") as fh:
+            fh.seek(i * CHUNK)
+            data = fh.read(CHUNK)
+        m = bot_call("sendDocument",
+                     {"chat_id": store_chat, "disable_notification": "true",
+                      "disable_content_type_detection": "true"},
+                     {"document": (f"{i:04d}.bin", data, "application/octet-stream")})
+        out[i] = (m["document"]["file_id"], m["message_id"], m["document"].get("file_size") or len(data))
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(send_chunk, range(n)))
+    with ThreadPoolExecutor(8) as gpool:
+        paths = list(gpool.map(lambda c: bot_call("getFile", {"file_id": c[0]})["file_path"], out))
+    hrs = int(link_hours)
+    exp = NEVER_SEC if hrs == 0 else int(time.time() + hrs * 3600)
+    exp_label = "♾ دائمی (حذف نمی‌شود)" if hrs == 0 else f"{hrs} ساعت (حذف خودکار)"
+    manifest = {"v": 1, "n": fpath.name, "s": size, "c": CHUNK, "e": exp,
+                "p": [[p, c[0], c[2]] for p, c in zip(paths, out)]}
+    mres = bot_call("sendDocument",
+                    {"chat_id": store_chat, "disable_notification": "true",
+                     "disable_content_type_detection": "true"},
+                    {"document": ("manifest.json", json.dumps(manifest).encode(), "application/json")})
+    mfid = mres["document"]["file_id"]
+    mpath = bot_call("getFile", {"file_id": mfid})["file_path"]
+    link = f"{BASE}/dl/{exp}/{dl_sig(mfid, exp)}/{mfid}/{b64url(mpath)}/{urllib.parse.quote(fpath.name)}"
+    requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+        json={"chat_id": job["chat_id"], "parse_mode": "HTML",
+              "link_preview_options": {"is_disabled": True},
+              "text": (f"🔗 <b>لینک دانلود مستقیم فیلم آماده شد!</b>\n\n"
+                       f"📄 <code>{html.escape(fpath.name)}</code>\n"
+                       f"📦 حجم: <code>{human_size(size)}</code>\n"
+                       f"⏳ اعتبار لینک: <code>{exp_label}</code>\n\n"
+                       f"<code>{link}</code>"),
+              "reply_markup": {"inline_keyboard": [[{"text": "⬇️ دانلود مستقیم", "url": link}]]}},
+        timeout=15)
+    hook("/hook/link_done", {"chat": store_chat,
+                             "ids": [c[1] for c in out] + [mres["message_id"]], "exp": exp})
 
 
 # ---------------- Auto Persian Hardsub (free Workers AI only) ----------------
@@ -1182,7 +1270,7 @@ def burn_hardsub(job, video_path: Path, info: dict):
     raise SubtitleError("burn_failed")
 
 # ---------------- Upload to Telegram ----------------
-async def upload_media(job, files):
+async def upload_media(job, files, store_chat="", link_hours=24):
     app = Client("bot_session", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
     await app.start()
     rename_kb = InlineKeyboardMarkup(
@@ -1253,14 +1341,15 @@ async def upload_media(job, files):
                     except Exception:
                         teaser_path = None
 
-                # 🎬 janfada intro (optional, default on)
-                if single and opts.get("intro", True):
+                # 🎬 janfada intro + watermark + outro (default on)
+                if single and (opts.get("intro", True) or opts.get("outro", True)
+                               or opts.get("watermark", True)):
                     try:
-                        send_stage(job, "🎬 <b>در حال چسباندن اینترو جانفدا...</b>")
-                        fpath = prepend_intro(fpath, info)
+                        send_stage(job, "🎬 <b>در حال افزودن اینترو، واترمارک و اوترو جانفدا...</b>")
+                        fpath = process_branding(fpath, info, opts)
                         info = probe_video(fpath)
                     except Exception:
-                        notify(job, "⚠️ چسباندن اینترو ناموفق بود؛ فیلم بدون اینترو ارسال می‌شود.")
+                        notify(job, "⚠️ افزودن اینترو/اوترو ناموفق بود؛ فیلم بدون آن‌ها ارسال می‌شود.")
 
                 # ✏️ true filename before upload
                 fpath = rename_for_upload(fpath, custom_name)
@@ -1326,6 +1415,13 @@ async def upload_media(job, files):
                         pass
                 await app.send_video(**send_kwargs)
 
+                if single:
+                    try:
+                        send_stage(job, "🔗 <b>در حال ساخت لینک دانلود مستقیم...</b>")
+                        make_download_link(job, fpath, store_chat, link_hours)
+                    except Exception:
+                        notify(job, "⚠️ ساخت لینک دانلود مستقیم ناموفق بود.")
+
                 if srt_path and Path(srt_path).exists():
                     try:
                         await app.send_document(
@@ -1368,7 +1464,7 @@ def main():
 
         if not files:
             raise RuntimeError("هیچ فایلی دانلود نشد.")
-        asyncio.run(upload_media(job, files))
+        asyncio.run(upload_media(job, files, res.get("store", ""), res.get("link_hours", 24)))
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
             json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": "✅🎉 دانلود و آپلود با موفقیت انجام شد!"},

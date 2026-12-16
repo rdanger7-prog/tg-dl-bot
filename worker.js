@@ -186,7 +186,7 @@ export class BotDO {
           title: p.title || 'Video',
           custom_name: p.custom_name || '',
           cover_file_id: p.cover_file_id || '',
-          opts: { format: opt.format, mode: opt.mode, subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false },
+          opts: { format: opt.format, mode: opt.mode, subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false },
         });
         await this.updateQueuedMsg(j);
         await this.tick();
@@ -527,7 +527,9 @@ export class BotDO {
       `✏️ <b>اسم فیلم:</b> ${p.custom_name ? `<code>${escHtml(p.custom_name)}</code>` : '<i>پیش‌فرض</i>'}\n` +
       `🖼️ <b>کاور فیلم:</b> ${p.cover_mode === 'auto' ? '😈 جانفدا (اتومات)' : p.cover_file_id ? '✅ دستی تنظیم شده' : '<i>خودکار از فیلم</i>'}\n` +
       `🎙️ <b>زیرنویس فارسی خودکار:</b> ${p.subtitle ? '🟢 روشن' : '🔴 خاموش'}\n` +
-      `🎬 <b>اینترو جانفدا:</b> ${p.intro === false ? '🔴 خاموش' : '🟢 روشن'}\n\n` +
+      `🎬 <b>اینترو جانفدا:</b> ${p.intro === false ? '🔴 خاموش' : '🟢 روشن'}\n` +
+      `🏁 <b>اوترو جانفدا:</b> ${p.outro === false ? '🔴 خاموش' : '🟢 روشن'}\n` +
+      `💧 <b>واترمارک روی فیلم:</b> ${p.watermark === false ? '🔴 خاموش' : '🟢 روشن'}\n\n` +
       `📦 خروجی: تامبنیل ۳۰تایی 🖼️ + تیزر ۳۰ ثانیه‌ای 🎞️ + فیلم 🎬\n` +
       `👇 گزینه‌ها را تنظیم کنید و بعد شروع را بزنید:`
     );
@@ -546,10 +548,22 @@ export class BotDO {
         callback_data: `opt:${p.id}:sub`,
         style: p.subtitle ? 'success' : 'danger',
       }],
+      [
+        {
+          text: `🎬 اینترو: ${p.intro === false ? '🔴 خاموش' : '🟢 روشن'}`,
+          callback_data: `opt:${p.id}:intro`,
+          style: p.intro === false ? 'danger' : 'success',
+        },
+        {
+          text: `🏁 اوترو: ${p.outro === false ? '🔴 خاموش' : '🟢 روشن'}`,
+          callback_data: `opt:${p.id}:outro`,
+          style: p.outro === false ? 'danger' : 'success',
+        },
+      ],
       [{
-        text: `🎬 اینترو جانفدا: ${p.intro === false ? '🔴 خاموش' : '🟢 روشن'}`,
-        callback_data: `opt:${p.id}:intro`,
-        style: p.intro === false ? 'danger' : 'success',
+        text: `💧 واترمارک جانفدا روی فیلم: ${p.watermark === false ? '🔴 خاموش' : '🟢 روشن'}`,
+        callback_data: `opt:${p.id}:wm`,
+        style: p.watermark === false ? 'danger' : 'success',
       }],
     ];
     if (p.cover_file_id || p.cover_mode === 'auto') {
@@ -565,7 +579,7 @@ export class BotDO {
       id: randomHex(5), uid: String(uid), chat_id, msg_id: 0, kind, url, torrent_file_id,
       title: String(title || 'فیلم').slice(0, 180),
       custom_name: String(custom_name || '').slice(0, 180),
-      cover_file_id: '', cover_mode: '', subtitle: false, intro: true, created: Date.now(),
+      cover_file_id: '', cover_mode: 'auto', subtitle: false, intro: true, outro: true, watermark: false, created: Date.now(),
     };
     const sent = await tg(this.env, 'sendMessage', {
       chat_id, parse_mode: 'HTML', text: this.optPanelText(p), reply_markup: this.optPanelKeyboard(p),
@@ -665,6 +679,17 @@ export class BotDO {
       await this.editOptPanel(p);
       return;
     }
+    if (action === 'outro' || action === 'wm') {
+      const key = action === 'outro' ? 'outro' : 'watermark';
+      p[key] = p[key] === false ? true : false;
+      this.savePending(p);
+      await tg(this.env, 'answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: p[key] ? '🟢 روشن شد' : '🔴 خاموش شد',
+      });
+      await this.editOptPanel(p);
+      return;
+    }
     if (action === 'start') {
       const wait = this.getJSON(`wait:${uid}`, null);
       if (wait && wait.pid === pid) {
@@ -683,7 +708,7 @@ export class BotDO {
         const probeId = 'p' + randomHex(5);
         const probe = {
           id: probeId, site: p.kind, url: p.url, custom_name: p.custom_name || '',
-          cover_file_id: p.cover_file_id || '', cover_mode: p.cover_mode || '', subtitle: !!p.subtitle, intro: p.intro !== false,
+          cover_file_id: p.cover_file_id || '', cover_mode: p.cover_mode || '', subtitle: !!p.subtitle, intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false,
           chat_id: chatId, msg_id: msgId, created: Date.now(), options: [],
         };
         this.saveProbe(probe);
@@ -700,7 +725,7 @@ export class BotDO {
         kind: p.kind, chat_id: chatId, msg_id: msgId, url: p.url || '',
         torrent_file_id: p.torrent_file_id || '', title: p.title || 'فیلم',
         custom_name: p.custom_name || '', cover_file_id: p.cover_file_id || '',
-        opts: { subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false },
+        opts: { subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false },
       });
       await this.updateQueuedMsg(j);
       await this.tick();
