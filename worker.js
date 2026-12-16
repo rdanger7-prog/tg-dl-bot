@@ -259,7 +259,7 @@ export class BotDO {
           '🚀 <b>سلام! به ربات همه‌کاره دانلودر خوش آمدید.</b>\n\n' +
           '📥 <b>لینک مستقیم:</b>\n' +
           '• لینک بفرستید؛ قبل از دانلود پنل گزینه‌ها می‌آید: <b>✏️ نام فیلم، 🖼️ کاور، 🎙️ زیرنویس فارسی خودکار</b>\n' +
-          '• خروجی: <b>تامبنیل ۳۰تایی + تیزر گیف ۲۰ ثانیه‌ای + ویدیو</b>\n\n' +
+          '• خروجی: <b>تامبنیل ۳۰تایی + تیزر گیف ۳۰ ثانیه‌ای + ویدیو</b>\n\n' +
           '🎬 <b>یوتیوب و ایکس (توییتر):</b>\n' +
           '• لینک ویدیو را بفرستید، گزینه‌ها را تنظیم کنید و بعد کیفیت را با <b>حجم دقیق</b> انتخاب کنید.\n\n' +
           '🧲 <b>تورنت:</b>\n' +
@@ -526,7 +526,7 @@ export class BotDO {
       `✏️ <b>اسم فیلم:</b> ${p.custom_name ? `<code>${escHtml(p.custom_name)}</code>` : '<i>پیش‌فرض</i>'}\n` +
       `🖼️ <b>کاور فیلم:</b> ${p.cover_file_id ? '✅ تنظیم شده' : '<i>خودکار از فیلم</i>'}\n` +
       `🎙️ <b>زیرنویس فارسی خودکار:</b> ${p.subtitle ? '🟢 روشن' : '🔴 خاموش'}\n\n` +
-      `📦 خروجی: تامبنیل ۳۰تایی 🖼️ + تیزر گیف ۲۰ ثانیه‌ای 🎞️ + فیلم 🎬\n` +
+      `📦 خروجی: تامبنیل ۳۰تایی 🖼️ + تیزر گیف ۳۰ ثانیه‌ای 🎞️ + فیلم 🎬\n` +
       `👇 گزینه‌ها را تنظیم کنید و بعد شروع را بزنید:`
     );
   }
@@ -993,6 +993,38 @@ export class BotDO {
 
     for (const j of [...this.jobs.values()]) {
       if (!ACTIVE.includes(j.status)) continue;
+      if (j.status === 'starting' && now - j.started > 60000 && this.env.GH_TOKEN && this.env.GH_REPO) {
+        // Watchdog: ask GitHub what the runner is actually doing, so a queued
+        // or failed run never leaves the user staring at "preparing" forever.
+        try {
+          const r = await this.gh(`/repos/${this.env.GH_REPO}/actions/runs?event=repository_dispatch&per_page=15`);
+          if (r.ok) {
+            const data = await r.json();
+            const run = (data.workflow_runs || []).find((x) => x.name === `${j.kind}-${j.id}`);
+            if (run) {
+              j.run_id = run.id;
+              this.saveJob(j);
+              const mins = Math.max(1, Math.round((now - j.started) / 60000));
+              if (run.status === 'completed' && run.conclusion !== 'success') {
+                await tg(this.env, 'editMessageText', {
+                  chat_id: j.chat_id, message_id: j.msg_id, parse_mode: 'HTML',
+                  text: `❌ <b>سرور گیت‌هاب قبل از شروع دانلود متوقف شد</b> (${escHtml(run.conclusion || 'نامشخص')}).\nلینک را دوباره بفرستید.`,
+                });
+                this.dropJob(j.id);
+                continue;
+              }
+              const label = run.status === 'queued' || run.status === 'waiting' || run.status === 'pending'
+                ? '⏳ در صف سرورهای گیت‌هاب است'
+                : '🔧 سرور گیت‌هاب روشن شده و در حال نصب ابزارهاست';
+              await tg(this.env, 'editMessageText', {
+                chat_id: j.chat_id, message_id: j.msg_id, parse_mode: 'HTML',
+                text: `🚀 <b>در حال آماده‌سازی سرور گیت‌هاب...</b> (${mins} دقیقه)\n${label}\n📄 <code>${escHtml(j.title)}</code>`,
+                reply_markup: { inline_keyboard: [[{ text: '❌ لغو', callback_data: `cancel:${j.id}`, style: 'danger' }]] },
+              });
+            }
+          }
+        } catch {}
+      }
       if (j.status === 'starting' && now - j.started > START_TIMEOUT) {
         await tg(this.env, 'editMessageText', { chat_id: j.chat_id, message_id: j.msg_id, text: '❌ گیت‌هاب این کار را به موقع شروع نکرد.' });
         this.dropJob(j.id);
