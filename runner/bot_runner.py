@@ -528,7 +528,7 @@ async def run_tolink(job, store_chat, link_hours):
 
     hrs = int(link_hours)
     exp = NEVER_SEC if hrs == 0 else int(time.time() + hrs * 3600)
-    exp_label = "♾ دائمی (حذف نمی‌شود)" if hrs == 0 else f"{hrs} ساعت (حذف خودکار)"
+    exp_line = "" if hrs == 0 else f"⏳ اعتبار لینک: <code>{hrs} ساعت (حذف خودکار)</code>\n"
 
     manifest = {"v": 1, "n": final_name, "s": size, "c": CHUNK, "e": exp,
                 "p": [[p, c[0], c[2]] for p, c in zip(paths, out)]}
@@ -554,7 +554,7 @@ async def run_tolink(job, store_chat, link_hours):
                 f"🔗 <b>لینک دانلود مستقیم آماده شد!</b>\n\n"
                 f"📄 <code>{final_name}</code>\n"
                 f"📦 حجم: <code>{human_size(size)}</code>\n"
-                f"⏳ اعتبار لینک: <code>{exp_label}</code>\n\n"
+                f"{exp_line}\n"
                 f"<code>{link}</code>"
             ),
             "reply_markup": {"inline_keyboard": [[{"text": "⬇️ دانلود مستقیم", "url": link}]]},
@@ -1094,7 +1094,7 @@ def process_branding(video_path: Path, info: dict, opts: dict):
     out = WORK / f"{video_path.stem}_branded.mp4"
     cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", graph,
            "-map", "[v]", "-map", "[a]",
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+           "-c:v", "libx264", "-preset", "superfast", "-crf", "20", "-threads", "0",
            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, errors="replace")
     if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
@@ -1124,7 +1124,7 @@ def make_download_link(job, fpath: Path, store_chat, link_hours):
         paths = list(gpool.map(lambda c: bot_call("getFile", {"file_id": c[0]})["file_path"], out))
     hrs = int(link_hours)
     exp = NEVER_SEC if hrs == 0 else int(time.time() + hrs * 3600)
-    exp_label = "♾ دائمی (حذف نمی‌شود)" if hrs == 0 else f"{hrs} ساعت (حذف خودکار)"
+    exp_line = "" if hrs == 0 else f"⏳ اعتبار لینک: <code>{hrs} ساعت (حذف خودکار)</code>\n"
     manifest = {"v": 1, "n": fpath.name, "s": size, "c": CHUNK, "e": exp,
                 "p": [[p, c[0], c[2]] for p, c in zip(paths, out)]}
     mres = bot_call("sendDocument",
@@ -1141,7 +1141,7 @@ def make_download_link(job, fpath: Path, store_chat, link_hours):
               "text": (f"🔗 <b>لینک دانلود مستقیم فیلم آماده شد!</b>\n\n"
                        f"📄 <code>{html.escape(fpath.name)}</code>\n"
                        f"📦 حجم: <code>{human_size(size)}</code>\n"
-                       f"⏳ اعتبار لینک: <code>{exp_label}</code>\n\n"
+                       f"{exp_line}\n"
                        f"<code>{link}</code>"),
               "reply_markup": {"inline_keyboard": [[{"text": "⬇️ دانلود مستقیم", "url": link}]]}},
         timeout=15)
