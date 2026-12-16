@@ -186,7 +186,7 @@ export class BotDO {
           title: p.title || 'Video',
           custom_name: p.custom_name || '',
           cover_file_id: p.cover_file_id || '',
-          opts: { format: opt.format, mode: opt.mode, subtitle: !!p.subtitle },
+          opts: { format: opt.format, mode: opt.mode, subtitle: !!p.subtitle, cover_mode: p.cover_mode || '' },
         });
         await this.updateQueuedMsg(j);
         await this.tick();
@@ -400,6 +400,7 @@ export class BotDO {
         return true;
       }
       pending.cover_file_id = fileId;
+      pending.cover_mode = 'manual';
       this.savePending(pending);
       this.setKV(`wait:${uid}`, '');
       await tg(this.env, 'sendMessage', { chat_id: chatId, text: '✅ کاور فیلم تنظیم شد 🖼️' });
@@ -524,7 +525,7 @@ export class BotDO {
       `━━━━━━━━━━━━━━━━━━\n` +
       `🎬 <b>${escHtml(p.title || 'فیلم')}</b>\n\n` +
       `✏️ <b>اسم فیلم:</b> ${p.custom_name ? `<code>${escHtml(p.custom_name)}</code>` : '<i>پیش‌فرض</i>'}\n` +
-      `🖼️ <b>کاور فیلم:</b> ${p.cover_file_id ? '✅ تنظیم شده' : '<i>خودکار از فیلم</i>'}\n` +
+      `🖼️ <b>کاور فیلم:</b> ${p.cover_mode === 'auto' ? '😈 جانفدا (اتومات)' : p.cover_file_id ? '✅ دستی تنظیم شده' : '<i>خودکار از فیلم</i>'}\n` +
       `🎙️ <b>زیرنویس فارسی خودکار:</b> ${p.subtitle ? '🟢 روشن' : '🔴 خاموش'}\n\n` +
       `📦 خروجی: تامبنیل ۳۰تایی 🖼️ + تیزر گیف ۳۰ ثانیه‌ای 🎞️ + فیلم 🎬\n` +
       `👇 گزینه‌ها را تنظیم کنید و بعد شروع را بزنید:`
@@ -534,9 +535,10 @@ export class BotDO {
   optPanelKeyboard(p) {
     const rows = [
       [{ text: '🚀 شروع دانلود', callback_data: `opt:${p.id}:start`, style: 'success' }],
+      [{ text: '✏️ نام فیلم', callback_data: `opt:${p.id}:name`, style: 'primary' }],
       [
-        { text: '✏️ نام فیلم', callback_data: `opt:${p.id}:name`, style: 'primary' },
-        { text: '🖼️ کاور فیلم', callback_data: `opt:${p.id}:cover`, style: 'primary' },
+        { text: '😈 کاور اتومات جانفدا', callback_data: `opt:${p.id}:coverauto`, style: p.cover_mode === 'auto' ? 'success' : 'primary' },
+        { text: '🖼️ کاور دستی', callback_data: `opt:${p.id}:cover`, style: 'primary' },
       ],
       [{
         text: `🎙️ زیرنویس فارسی خودکار: ${p.subtitle ? '🟢 روشن' : '🔴 خاموش'}`,
@@ -544,7 +546,7 @@ export class BotDO {
         style: p.subtitle ? 'success' : 'danger',
       }],
     ];
-    if (p.cover_file_id) {
+    if (p.cover_file_id || p.cover_mode === 'auto') {
       rows.push([{ text: '🗑️ حذف کاور', callback_data: `opt:${p.id}:coverdel`, style: 'danger' }]);
     }
     rows.push([{ text: '❌ لغو', callback_data: `opt:${p.id}:cancel`, style: 'danger' }]);
@@ -557,7 +559,7 @@ export class BotDO {
       id: randomHex(5), uid: String(uid), chat_id, msg_id: 0, kind, url, torrent_file_id,
       title: String(title || 'فیلم').slice(0, 180),
       custom_name: String(custom_name || '').slice(0, 180),
-      cover_file_id: '', subtitle: false, created: Date.now(),
+      cover_file_id: '', cover_mode: '', subtitle: false, created: Date.now(),
     };
     const sent = await tg(this.env, 'sendMessage', {
       chat_id, parse_mode: 'HTML', text: this.optPanelText(p), reply_markup: this.optPanelKeyboard(p),
@@ -621,8 +623,17 @@ export class BotDO {
       });
       return;
     }
+    if (action === 'coverauto') {
+      p.cover_mode = 'auto';
+      p.cover_file_id = '';
+      this.savePending(p);
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '😈 کاور اتومات جانفدا تنظیم شد' });
+      await this.editOptPanel(p);
+      return;
+    }
     if (action === 'coverdel') {
       p.cover_file_id = '';
+      p.cover_mode = '';
       this.savePending(p);
       await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🗑️ کاور حذف شد' });
       await this.editOptPanel(p);
@@ -656,7 +667,7 @@ export class BotDO {
         const probeId = 'p' + randomHex(5);
         const probe = {
           id: probeId, site: p.kind, url: p.url, custom_name: p.custom_name || '',
-          cover_file_id: p.cover_file_id || '', subtitle: !!p.subtitle,
+          cover_file_id: p.cover_file_id || '', cover_mode: p.cover_mode || '', subtitle: !!p.subtitle,
           chat_id: chatId, msg_id: msgId, created: Date.now(), options: [],
         };
         this.saveProbe(probe);
@@ -673,7 +684,7 @@ export class BotDO {
         kind: p.kind, chat_id: chatId, msg_id: msgId, url: p.url || '',
         torrent_file_id: p.torrent_file_id || '', title: p.title || 'فیلم',
         custom_name: p.custom_name || '', cover_file_id: p.cover_file_id || '',
-        opts: { subtitle: !!p.subtitle },
+        opts: { subtitle: !!p.subtitle, cover_mode: p.cover_mode || '' },
       });
       await this.updateQueuedMsg(j);
       await this.tick();

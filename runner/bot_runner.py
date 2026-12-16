@@ -580,7 +580,8 @@ class Aria2:
             f"--rpc-secret={self.secret}", f"--dir={dl_dir}",
             "--quiet=true", "--file-allocation=none", "--check-certificate=false",
             "--seed-time=0", "--enable-dht=true", "--bt-enable-lpd=true",
-            "--bt-max-peers=120", "--content-disposition-default-utf8=true",
+            "--bt-max-peers=300", "--bt-request-peer-speed-limit=10M",
+            "--bt-tracker=udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,udp://exodus.desync.com:6969/announce,udp://tracker.moeking.me:6969/announce", "--content-disposition-default-utf8=true",
         ]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(40):
@@ -914,6 +915,13 @@ def download_custom_cover(file_id):
     return make_cover_images(raw)
 
 
+def auto_cover_images():
+    asset = Path(__file__).resolve().parent.parent / "assets" / "janfada-cover.b64"
+    raw = WORK / "cover_raw"
+    raw.write_bytes(base64.b64decode(asset.read_text().strip()))
+    return make_cover_images(raw)
+
+
 def make_teaser(video_path: Path, info: dict):
     """30s GIF teaser: 5 clips x 6s from across the film, hard cuts (no fade/black)."""
     dur = float(info.get("duration") or 0)
@@ -1184,10 +1192,13 @@ async def upload_media(job, files):
 
                 # 🖼️ custom cover (pre-upload)
                 cover_path = None
-                if single and job.get("cover_file_id"):
+                if single and (job.get("cover_file_id") or opts.get("cover_mode") == "auto"):
                     try:
                         send_stage(job, "🖼️ <b>در حال آماده‌سازی کاور فیلم...</b>")
-                        cover_path, thumb_path = download_custom_cover(job["cover_file_id"])
+                        if job.get("cover_file_id"):
+                            cover_path, thumb_path = download_custom_cover(job["cover_file_id"])
+                        else:
+                            cover_path, thumb_path = auto_cover_images()
                     except Exception:
                         cover_path = None
                         notify(job, "⚠️ آماده‌سازی کاور ناموفق بود؛ از کاور خودکار فیلم استفاده می‌شود.")
