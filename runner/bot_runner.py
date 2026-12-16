@@ -927,12 +927,12 @@ def make_teaser(video_path: Path, info: dict):
     for i, st in enumerate(starts):
         vparts.append(
             f"[0:v]trim=start={st:.2f}:end={st + clip:.2f},setpts=PTS-STARTPTS,"
-            f"scale='min(640,iw)':-2:flags=lanczos,fps=12[v{i}]"
+            f"scale='min(560,iw)':-2:flags=lanczos,fps=24[v{i}]"
         )
     n = len(starts)
     graph = ";".join(vparts + [
         "".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0,split[s0][s1]",
-        "[s0]palettegen=max_colors=192:stats_mode=diff[pal]",
+        "[s0]palettegen=max_colors=160:stats_mode=diff[pal]",
         "[s1][pal]paletteuse=dither=bayer:bayer_scale=3[out]",
     ])
     cmd = ["ffmpeg", "-y", "-i", str(video_path), "-filter_complex", graph,
