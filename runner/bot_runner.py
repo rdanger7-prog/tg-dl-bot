@@ -1037,6 +1037,97 @@ def process_branding_fast(video_path: Path, info: dict, opts: dict):
     return out
 
 
+def watermark_spots(video_path: Path, info: dict, opts: dict):
+    """Watermark only at start / middle / end (8s each, fade in/out).
+    Only those short segments are re-encoded; the rest is stream-copied,
+    so it finishes in seconds and film quality/size stay untouched."""
+    if info.get("vcodec") != "H264" or (info.get("has_audio") and info.get("acodec") != "AAC"):
+        return None
+    dur = float(info.get("duration") or 0)
+    if dur < 40:
+        return None
+    w = int(info.get("width") or 854); h = int(info.get("height") or 480)
+    w -= w % 2; h -= h % 2
+    fps = info.get("fps") or 30.0
+    sr = info.get("sample_rate") or 48000
+    ch = info.get("channels") or 2
+    # keyframe times for clean copy boundaries
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
+             "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(video_path)],
+            text=True, timeout=300)
+        keys = sorted(float(l.split(",")[0]) for l in out.splitlines()
+                      if l.strip().endswith("K_") or ",K" in l)
+    except Exception:
+        keys = []
+    def snap(t):
+        if not keys:
+            return t
+        return min(keys, key=lambda k: abs(k - t))
+    seg = 8.0
+    spots = [(0.0, snap(seg)), (snap(dur / 2 - seg / 2), snap(dur / 2 + seg / 2)),
+             (snap(dur - seg), dur)]
+    # build alternating parts: (start, end, watermark?)
+    parts = []
+    cur = 0.0
+    for a, b in spots:
+        if a > cur + 0.5:
+            parts.append((cur, a, False))
+        parts.append((max(a, cur), b, True))
+        cur = b
+    if cur < dur - 0.5:
+        parts.append((cur, dur, False))
+    wm_asset = Path(__file__).resolve().parent.parent / "assets" / "watermark-janfada.b64"
+    wm_img = WORK / "watermark.png"
+    wm_img.write_bytes(base64.b64decode(wm_asset.read_text().strip()))
+    wm_w = max(90, int(w * 0.15))
+    pos = {"tl": "12:12", "tr": "W-w-12:12", "bl": "12:H-h-12", "br": "W-w-12:H-h-12"}.get(
+        opts.get("wm_pos") or "tl", "12:12")
+    files = []
+    for i, (a, b, is_wm) in enumerate(parts):
+        out_f = WORK / f"wm_part_{i}.mp4"
+        length = b - a
+        if length <= 0.2:
+            continue
+        if is_wm:
+            fade_out = max(0.0, length - 1.0)
+            graph = (f"[1:v]scale={wm_w}:-2,format=rgba,colorchannelmixer=aa=0.92,"
+                     f"fade=t=in:st=0:d=1:alpha=1,fade=t=out:st={fade_out:.2f}:d=1:alpha=1[wm];"
+                     f"[0:v]scale={w}:{h},setsar=1[base];[base][wm]overlay={pos}:shortest=1[v]")
+            cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.3f}", "-i", str(video_path),
+                   "-loop", "1", "-i", str(wm_img), "-t", f"{length:.3f}",
+                   "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?",
+                   "-c:v", "libx264", "-preset", "superfast", "-crf", "20",
+                   "-r", str(fps), "-video_track_timescale", "30000",
+                   "-c:a", "aac", "-ar", str(sr), "-ac", str(ch), "-b:a", "160k",
+                   "-movflags", "+faststart", str(out_f)]
+        else:
+            cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.3f}", "-i", str(video_path),
+                   "-t", f"{length:.3f}", "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                   "-video_track_timescale", "30000",
+                   "-movflags", "+faststart", str(out_f)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, errors="replace")
+        if r.returncode != 0 or not out_f.exists() or out_f.stat().st_size == 0:
+            return None
+        files.append(out_f)
+    list_file = WORK / "wm_concat.txt"
+    list_file.write_text("".join(f"file '{f}'\n" for f in files))
+    out = WORK / f"{video_path.stem}_wm.mp4"
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+                        "-i", str(list_file), "-c", "copy",
+                        "-movflags", "+faststart", str(out)],
+                       capture_output=True, text=True, timeout=900, errors="replace")
+    if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        return None
+    try:
+        if abs(probe_video(out)["duration"] - dur) > 3:
+            return None
+    except Exception:
+        return None
+    return out
+
+
 def process_branding(video_path: Path, info: dict, opts: dict):
     """Intro + watermarked film + outro in one re-encode pass."""
     w = int(info.get("width") or 854); h = int(info.get("height") or 480)
@@ -1416,7 +1507,11 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                     try:
                         send_stage(job, "🎬 <b>در حال افزودن اینترو، واترمارک و اوترو جانفدا...</b>")
                         branded = None
-                        if not opts.get("watermark", True):
+                        if opts.get("watermark", True):
+                            wm_film = watermark_spots(fpath, info, opts)
+                            if wm_film:
+                                branded = process_branding_fast(wm_film, probe_video(wm_film), opts)
+                        else:
                             branded = process_branding_fast(fpath, info, opts)
                         fpath = branded or process_branding(fpath, info, opts)
                         info = probe_video(fpath)
