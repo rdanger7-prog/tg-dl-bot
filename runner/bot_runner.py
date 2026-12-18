@@ -1311,6 +1311,7 @@ def probe_video(path: Path):
     return {"duration": dur, "width": w, "height": h, "vcodec": vcodec, "acodec": acodec,
             "size": path.stat().st_size, "has_audio": bool(astream),
             "fps": fps if 1 <= fps <= 120 else 30.0,
+            "pix_fmt": vstream.get("pix_fmt") or "yuv420p",
             "sample_rate": int(astream.get("sample_rate") or 48000),
             "channels": int(astream.get("channels") or 2)}
 
@@ -1542,7 +1543,10 @@ def auto_cover_images():
 
 
 def make_teaser(video_path: Path, info: dict):
-    """30s video teaser: 5 clips x 6s, hard cuts, original audio, <=854px wide."""
+    """30s video teaser: 5 clips x 6s, hard cuts, original audio, <=854px wide.
+    Each clip is a separate fast-seek (-ss before -i) input, so we decode only
+    the 30s we need instead of decoding the whole film up to the last clip
+    (very slow with AV1 sources)."""
     dur = float(info.get("duration") or 0)
     if dur < 25:
         return None
@@ -1550,29 +1554,27 @@ def make_teaser(video_path: Path, info: dict):
     centers = [0.05, 0.25, 0.45, 0.65, 0.85]
     starts = [min(max(dur * c - clip / 2, 0.0), max(0.0, dur - clip)) for c in centers]
     out = WORK / f"{video_path.stem}_teaser.mp4"
-    vparts, aparts = [], []
+    inputs, vparts, aparts = [], [], []
     for i, st in enumerate(starts):
+        inputs += ["-ss", f"{st:.2f}", "-t", f"{clip:.2f}", "-i", str(video_path)]
         vparts.append(
-            f"[0:v]trim=start={st:.2f}:end={st + clip:.2f},setpts=PTS-STARTPTS,"
+            f"[{i}:v]setpts=PTS-STARTPTS,"
             f"scale='min(854,iw)':-2:flags=lanczos,fps=30,format=yuv420p[v{i}]"
         )
         if info.get("has_audio"):
-            aparts.append(
-                f"[0:a]atrim=start={st:.2f}:end={st + clip:.2f},asetpts=PTS-STARTPTS,"
-                f"aresample=48000[a{i}]"
-            )
+            aparts.append(f"[{i}:a]asetpts=PTS-STARTPTS,aresample=48000[a{i}]")
     n = len(starts)
     if info.get("has_audio"):
         graph = ";".join(vparts + aparts +
                          ["".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[v][a]"])
-        cmd = ["ffmpeg", "-y", "-i", str(video_path), "-filter_complex", graph,
+        cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", graph,
                "-map", "[v]", "-map", "[a]"]
     else:
         graph = ";".join(vparts +
                          ["".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]"])
-        cmd = ["ffmpeg", "-y", "-i", str(video_path),
+        cmd = ["ffmpeg", "-y", *inputs,
                "-f", "lavfi", "-t", f"{clip * n:.2f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-               "-filter_complex", graph, "-map", "[v]", "-map", "1:a"]
+               "-filter_complex", graph, "-map", "[v]", "-map", f"{n}:a"]
     cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, errors="replace")
@@ -1588,25 +1590,87 @@ def _asset_video(name):
     return out
 
 
+
+_ENCODERS = None
+def _has_encoder(name):
+    global _ENCODERS
+    if _ENCODERS is None:
+        try:
+            _ENCODERS = subprocess.check_output(
+                ["ffmpeg", "-hide_banner", "-encoders"], text=True, timeout=30)
+        except Exception:
+            _ENCODERS = ""
+    return f" {name} " in _ENCODERS or f" {name}\n" in _ENCODERS
+
+
+def _segment_encoders(info):
+    """Encoder args to make short segments (intro/outro/watermark spots) in the
+    SAME codec as the film, so the film itself is stream-copied untouched
+    (glued) instead of re-encoded. Returns (video_args, audio_args) or None."""
+    vc = (info.get("vcodec") or "").upper()
+    if vc == "H264":
+        v = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
+    elif vc in ("HEVC", "H265"):
+        if not _has_encoder("libx265"):
+            return None
+        v = ["-c:v", "libx265", "-preset", "veryfast", "-crf", "20",
+             "-tag:v", "hvc1"]
+    elif vc == "AV1":
+        if _has_encoder("libsvtav1"):
+            v = ["-c:v", "libsvtav1", "-preset", "12", "-crf", "32"]
+        elif _has_encoder("libaom-av1"):
+            v = ["-c:v", "libaom-av1", "-cpu-used", "8", "-crf", "32", "-b:v", "0"]
+        else:
+            return None
+    elif vc == "VP9":
+        if not _has_encoder("libvpx-vp9"):
+            return None
+        v = ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8",
+             "-crf", "32", "-b:v", "0"]
+    else:
+        return None
+    # Cap segment bitrate near source bitrate so short segments cannot
+    # balloon the file (CRF-only AV1 spots tripled a test file's size).
+    dur = float(info.get("duration") or 0)
+    size = float(info.get("size") or 0)
+    if dur > 0 and size > 0:
+        cap = int(max(300_000, size * 8 / dur * 1.2))
+        v = v + ["-b:v", str(cap), "-maxrate", str(int(cap * 1.25)),
+                 "-bufsize", str(cap * 2)]
+    if not info.get("has_audio"):
+        return v, ["-c:a", "aac"]
+    ac = (info.get("acodec") or "").upper()
+    sr = str(info.get("sample_rate") or 48000)
+    ch = str(info.get("channels") or 2)
+    if ac == "AAC":
+        a = ["-c:a", "aac", "-ar", sr, "-ac", ch, "-b:a", "160k"]
+    elif ac == "OPUS":
+        a = ["-c:a", "libopus", "-ar", sr, "-ac", ch, "-b:a", "128k"]
+    elif ac == "MP3":
+        a = ["-c:a", "libmp3lame", "-ar", sr, "-ac", ch, "-b:a", "160k"]
+    else:
+        return None
+    return v, a
+
+
 def process_branding_fast(video_path: Path, info: dict, opts: dict):
     """Intro/outro only: encode just the short segments to match the film,
     then stream-copy concat. Film quality/size untouched, very fast."""
-    if info.get("vcodec") != "H264" or (info.get("has_audio") and info.get("acodec") != "AAC"):
+    enc = _segment_encoders(info)
+    if not enc:
         return None
+    venc, aenc = enc
     w = int(info.get("width") or 854); h = int(info.get("height") or 480)
     w -= w % 2; h -= h % 2
     fps = info.get("fps") or 30.0
-    sr = info.get("sample_rate") or 48000
-    ch = info.get("channels") or 2
+    pix = info.get("pix_fmt") or "yuv420p"
     def segment(asset_name, out_name):
         src = _asset_video(asset_name)
         out = WORK / out_name
         vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-              f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps},format=yuv420p,setsar=1")
+              f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps},format={pix},setsar=1")
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vf", vf,
-               "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-               "-video_track_timescale", "30000",
-               "-c:a", "aac", "-ar", str(sr), "-ac", str(ch), "-b:a", "160k",
+               *venc, "-video_track_timescale", "30000", *aenc,
                "-movflags", "+faststart", str(out)]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, errors="replace")
         if r.returncode != 0 or not out.exists():
@@ -1651,8 +1715,10 @@ def watermark_spots(video_path: Path, info: dict, opts: dict):
     """Watermark only at start / middle / end (8s each, fade in/out).
     Only those short segments are re-encoded; the rest is stream-copied,
     so it finishes in seconds and film quality/size stay untouched."""
-    if info.get("vcodec") != "H264" or (info.get("has_audio") and info.get("acodec") != "AAC"):
+    enc = _segment_encoders(info)
+    if not enc:
         return None
+    venc, aenc = enc
     dur = float(info.get("duration") or 0)
     if dur < 40:
         return None
@@ -1704,14 +1770,12 @@ def watermark_spots(video_path: Path, info: dict, opts: dict):
             fade_out = max(0.0, length - 1.0)
             graph = (f"[1:v]scale={wm_w}:-2,format=rgba,colorchannelmixer=aa=0.92,"
                      f"fade=t=in:st=0:d=1:alpha=1,fade=t=out:st={fade_out:.2f}:d=1:alpha=1[wm];"
-                     f"[0:v]scale={w}:{h},setsar=1[base];[base][wm]overlay={pos}:shortest=1[v]")
+                     f"[0:v]scale={w}:{h},format={info.get('pix_fmt') or 'yuv420p'},setsar=1[base];[base][wm]overlay={pos}:shortest=1[v]")
             cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.3f}", "-i", str(video_path),
                    "-loop", "1", "-i", str(wm_img), "-t", f"{length:.3f}",
                    "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?",
-                   "-c:v", "libx264", "-preset", "superfast", "-crf", "20",
-                   "-r", str(fps), "-video_track_timescale", "30000",
-                   "-c:a", "aac", "-ar", str(sr), "-ac", str(ch), "-b:a", "160k",
-                   "-movflags", "+faststart", str(out_f)]
+                   *venc, "-r", str(fps), "-video_track_timescale", "30000",
+                   *aenc, "-movflags", "+faststart", str(out_f)]
         else:
             cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.3f}", "-i", str(video_path),
                    "-t", f"{length:.3f}", "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
@@ -1735,71 +1799,6 @@ def watermark_spots(video_path: Path, info: dict, opts: dict):
             return None
     except Exception:
         return None
-    return out
-
-
-def process_branding(video_path: Path, info: dict, opts: dict):
-    """Intro + watermarked film + outro in one re-encode pass."""
-    w = int(info.get("width") or 854); h = int(info.get("height") or 480)
-    w -= w % 2; h -= h % 2
-    inputs, parts, segs = [], [], []
-    idx = 0
-    def norm_video(i, label, watermark=False):
-        base = (f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS")
-        if watermark:
-            wm_w = max(90, int(w * 0.15))
-            parts.append(f"[WMIMG]scale={wm_w}:-2,format=rgba,colorchannelmixer=aa=0.92[wm]")
-            parts.append(base + f"[base{label}]")
-            parts.append(f"[base{label}][wm]overlay=W-w-14:H-h-14[v{label}]")
-        else:
-            parts.append(base + f"[v{label}]")
-    def norm_audio(i, label):
-        parts.append(f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,aresample=48000,asetpts=PTS-STARTPTS[a{label}]")
-    if opts.get("intro", True):
-        inputs += ["-i", str(_asset_video("intro-janfada.b64"))]
-        norm_video(idx, len(segs)); norm_audio(idx, len(segs)); segs.append(len(segs)); idx += 1
-    film_idx = idx
-    inputs += ["-i", str(video_path)]; idx += 1
-    wm_idx = None
-    if opts.get("watermark", True):
-        wm_asset = Path(__file__).resolve().parent.parent / "assets" / "watermark-janfada.b64"
-        wm_img = WORK / "watermark.png"
-        wm_img.write_bytes(base64.b64decode(wm_asset.read_text().strip()))
-        wm_idx = idx
-        inputs += ["-loop", "1", "-i", str(wm_img)]; idx += 1
-    # watermark label placeholder replaced after inputs known
-    film_label = len(segs)
-    if wm_idx is not None:
-        base = (f"[{film_idx}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS")
-        wm_w = max(90, int(w * 0.15))
-        parts.append(f"[{wm_idx}:v]scale={wm_w}:-2,format=rgba,colorchannelmixer=aa=0.92[wm]")
-        parts.append(base + "[filmbase]")
-        pos = {"tl": "12:12", "tr": "W-w-12:12", "bl": "12:H-h-12", "br": "W-w-12:H-h-12"}.get(opts.get("wm_pos") or "tl", "12:12")
-        parts.append(f"[filmbase][wm]overlay={pos}:shortest=1[v{film_label}]")
-    else:
-        norm_video(film_idx, film_label)
-    if info.get("has_audio"):
-        norm_audio(film_idx, film_label)
-    else:
-        inputs += ["-f", "lavfi", "-t", str(max(1.0, float(info.get("duration") or 60))),
-                   "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
-        norm_audio(idx, film_label); idx += 1
-    segs.append(film_label)
-    if opts.get("outro", True):
-        inputs += ["-i", str(_asset_video("outro-janfada.b64"))]
-        norm_video(idx, len(segs)); norm_audio(idx, len(segs)); segs.append(len(segs)); idx += 1
-    graph = ";".join(parts + [
-        "".join(f"[v{i}][a{i}]" for i in segs) + f"concat=n={len(segs)}:v=1:a=1[v][a]"])
-    out = WORK / f"{video_path.stem}_branded.mp4"
-    cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", graph,
-           "-map", "[v]", "-map", "[a]",
-           "-c:v", "libx264", "-preset", "superfast", "-crf", "20", "-threads", "0",
-           "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, errors="replace")
-    if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-        raise RuntimeError("branding failed: " + (r.stderr or "")[-300:])
     return out
 
 
@@ -2121,9 +2120,22 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                             wm_film = watermark_spots(fpath, info, opts)
                             if wm_film:
                                 branded = process_branding_fast(wm_film, probe_video(wm_film), opts)
+                            if not branded:
+                                # watermark failed: still glue intro/outro
+                                # (film untouched) before any re-encode
+                                branded = process_branding_fast(fpath, info, opts)
                         else:
                             branded = process_branding_fast(fpath, info, opts)
-                        fpath = branded or process_branding(fpath, info, opts)
+                        print(f"[branding] src={info.get('vcodec')}/{info.get('acodec')} "
+                              f"size={fpath.stat().st_size} fast={'yes' if branded else 'no'}", flush=True)
+                        if branded:
+                            fpath = branded
+                        else:
+                            # NEVER re-encode the film (Carter's rule, all
+                            # paths): skip branding, send film untouched.
+                            notify(job, "⚠️ اینترو/اوترو/واترمارک روی این کدک قابل چسباندن نبود؛ "
+                                        "فیلم بدون تغییر کیفیت و بدون آن‌ها ارسال می‌شود.")
+                        print(f"[branding] output size={fpath.stat().st_size}", flush=True)
                         info = probe_video(fpath)
                     except Exception:
                         notify(job, "⚠️ افزودن اینترو/اوترو ناموفق بود؛ فیلم بدون آن‌ها ارسال می‌شود.")
