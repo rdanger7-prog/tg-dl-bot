@@ -1728,13 +1728,23 @@ def sanitize_custom_name(name, ext):
         stem = stem[: -len(known)]
     stem = re.sub(r'[\\/:*?"<>|\x00-\x1f\r\n]', "_", stem)
     stem = re.sub(r"\s+", " ", stem).strip(" ._") or "video"
-    return stem[:120].strip() + ext
+    return stem[:200].strip() + ext
 
 
-def rename_for_upload(fpath: Path, custom_name: str):
+def rename_for_upload(fpath: Path, custom_name: str, force_ext: str = ""):
+    """True filename before upload. force_ext (Phase 2: always .mp4 when a
+    NaughtyBlog link was given) replaces the source suffix by RENAME ONLY;
+    the film is never re-encoded to change its extension."""
+    force_ext = (force_ext or "").lower()
+    if force_ext and not force_ext.startswith("."):
+        force_ext = "." + force_ext
     if not custom_name:
-        return fpath
-    target = fpath.with_name(sanitize_custom_name(custom_name, fpath.suffix))
+        if not force_ext or fpath.suffix.lower() == force_ext:
+            return fpath
+        target = fpath.with_name(fpath.stem + force_ext)
+    else:
+        target = fpath.with_name(
+            sanitize_custom_name(custom_name, force_ext or fpath.suffix))
     if target == fpath:
         return fpath
     if target.exists():
@@ -2300,10 +2310,23 @@ async def upload_media(job, files, store_chat="", link_hours=24):
     videos = [f for f in files if f.suffix.lower() in VIDEO_EXT]
     main_file = max(videos, key=lambda f: f.stat().st_size) if videos else (files[0] if files else None)
     outputs = None  # Janfada automation: message ids of the 4 outputs
+    diagnostics = []
+    force_ext = (opts.get("force_ext") or "").lower()
+    # Phase 2 auto-name is single-file only: a multi-file torrent keeps its
+    # own filenames (manual name override still applies to the main file).
+    multi_auto_block = bool(job.get("nb_url")) and job.get("name_source") != "manual" \
+        and len(videos) > 1
+    if multi_auto_block:
+        msg = ("⚠️ تورنت چندفایلی است؛ اسم خودکار NaughtyBlog فقط برای "
+               "تورنت تک‌فایل اعمال می‌شود و روی این دانلود اعمال نشد.")
+        diagnostics.append(msg)
+        notify(job, msg)
     try:
         for fpath in files:
             single = fpath == main_file
-            custom_name = job.get("custom_name") if single else ""
+            custom_name = job.get("custom_name") if single and not multi_auto_block else ""
+            eff_force_ext = force_ext if single and not multi_auto_block else ""
+            src_ext = fpath.suffix.lower()
             display_name = custom_name or fpath.stem
             # display stem without a known extension
             if os.path.splitext(display_name)[1].lower() in KNOWN_EXT:
@@ -2393,8 +2416,13 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                     except Exception:
                         notify(job, "⚠️ افزودن اینترو/اوترو ناموفق بود؛ فیلم بدون آن‌ها ارسال می‌شود.")
 
-                # ✏️ true filename before upload
-                fpath = rename_for_upload(fpath, custom_name)
+                # ✏️ true filename before upload (rename only, never re-encode)
+                if eff_force_ext and src_ext != eff_force_ext:
+                    msg = (f"ℹ️ پسوند فایل منبع {src_ext or 'نامشخص'} بود؛ بدون انکد مجدد "
+                           f"خروجی با پسوند {eff_force_ext} ارسال می‌شود (فقط تغییر نام).")
+                    diagnostics.append(msg)
+                    notify(job, msg)
+                fpath = rename_for_upload(fpath, custom_name, eff_force_ext)
                 display_name = fpath.stem
                 info["size"] = fpath.stat().st_size
                 cap_name = html.escape(display_name)
@@ -2473,6 +2501,7 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                         "direct_url": (direct_info or {}).get("direct_url"),
                         "direct_msg_id": (direct_info or {}).get("direct_msg_id"),
                         "title": display_name,
+                        "diagnostics": diagnostics,
                     }
 
                 if srt_path and Path(srt_path).exists():
@@ -2483,12 +2512,12 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                     except Exception:
                         pass
             elif ext in AUDIO_EXT:
-                fpath = rename_for_upload(fpath, custom_name)
+                fpath = rename_for_upload(fpath, custom_name, eff_force_ext)
                 await app.send_audio(chat_id=job["chat_id"], audio=str(fpath),
                                      caption=f"🎵 <b>{html.escape(fpath.stem)}</b>",
                                      reply_markup=rename_kb)
             else:
-                fpath = rename_for_upload(fpath, custom_name)
+                fpath = rename_for_upload(fpath, custom_name, eff_force_ext)
                 await app.send_document(chat_id=job["chat_id"], document=str(fpath),
                                         caption=html.escape(fpath.name), reply_markup=rename_kb)
     finally:
@@ -2530,7 +2559,10 @@ def main():
             json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": "✅🎉 دانلود و آپلود با موفقیت انجام شد!"},
             timeout=15,
         )
-        done_body = {"outputs": outputs, "chat_id": job["chat_id"], "kind": KIND} if outputs else {}
+        done_body = ({"outputs": outputs, "chat_id": job["chat_id"], "kind": KIND,
+                      "nb_url": job.get("nb_url") or "",
+                      "film_key": job.get("film_key"),
+                      "meta": job.get("meta")} if outputs else {})
         if not hook("/hook/done", done_body):
             hook("/hook/done", done_body)  # one retry; worker dedupes by job id
     except Exception as e:

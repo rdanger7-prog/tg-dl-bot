@@ -176,6 +176,7 @@ export class BotDO {
         const rec = this.loadAuto(data.split(':')[1]);
         if (!rec) return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'رکورد اتوماسیون پیدا نشد.', show_alert: true });
         if (rec.status === 'done') return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'قبلاً کامل شده ✅' });
+        if (rec.status === 'awaiting_outputs') return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '⏳ هنوز خروجی‌های فیلم آماده نشده‌اند.', show_alert: true });
         if (rec.status === 'running') return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'در حال انجامه ⏳' });
         await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'دوباره شروع شد 🔁' });
         this.state.waitUntil(this.runAutomation(rec).catch((e) => console.error('automation', e)));
@@ -207,6 +208,7 @@ export class BotDO {
           uid, chat_id: chatId, kind: 'st', url: p.url,
           title: p.title || '🎬 فیلم استریم', custom_name: p.custom_name || '',
           stream: { ...opt.spec, label: opt.label, size_txt: opt.size_txt || '' },
+          ...nbFieldsFrom(p),
         });
         return;
       }
@@ -233,8 +235,10 @@ export class BotDO {
           title: p.title || 'Video',
           custom_name: p.custom_name || '',
           cover_file_id: p.cover_file_id || '',
+          ...nbFieldsFrom(p),
           opts: { format: opt.format, mode: opt.mode, subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false, wm_pos: p.wm_pos || 'tl', wm_pos: p.wm_pos || 'tl' },
         });
+        this.precreateAuto(j);
         await this.updateQueuedMsg(j);
         await this.tick();
         return;
@@ -378,6 +382,45 @@ export class BotDO {
       return;
     }
 
+    // Phase 2 intake: a NaughtyBlog link + a magnet in one message (either
+    // order, anywhere in the text; Carter supplies the magnet himself).
+    // Exactly one of each + admin -> options panel immediately, metadata
+    // extraction runs async behind it. Multiples -> diagnostic + plain
+    // magnet panel with the first magnet. Magnet-only / NB-only messages
+    // fall through to the unchanged flows below.
+    const nbParsed = parseNbMagnetMessage(text);
+    if (nbParsed.magnet && (nbParsed.multiple && (nbParsed.nbUrl || nbParsed.magnets.length > 1))) {
+      await tg(this.env, 'sendMessage', {
+        chat_id: chatId, parse_mode: 'HTML',
+        text: `⚠️ چند مگنت/لینک NaughtyBlog توی یک پیام پیدا شد (مگنت: ${nbParsed.magnets.length}، NaughtyBlog: ${nbParsed.nbUrls.length})؛ ` +
+          'برای جلوگیری از اشتباه، فقط <b>اولین مگنت</b> بدون اتوماسیون فاز ۲ باز شد. هر جفت مگنت + NaughtyBlog را جدا بفرست.',
+      });
+      await this.createOptPanel({
+        uid, chat_id: chatId, kind: 'tr', url: nbParsed.magnet,
+        title: magnetTitle(nbParsed.magnet, nbParsed.manualName), custom_name: nbParsed.manualName,
+      });
+      return;
+    }
+    if (nbParsed.phase2) {
+      if (!this.isAdmin(uid)) {
+        // Automation is admin-only (Phase 1 rule); plain magnet panel.
+        await this.createOptPanel({
+          uid, chat_id: chatId, kind: 'tr', url: nbParsed.magnet,
+          title: magnetTitle(nbParsed.magnet, nbParsed.manualName), custom_name: nbParsed.manualName,
+        });
+        return;
+      }
+      const p = await this.createOptPanel({
+        uid, chat_id: chatId, kind: 'tr', url: nbParsed.magnet,
+        title: magnetTitle(nbParsed.magnet, nbParsed.manualName),
+        custom_name: nbParsed.manualName,
+        nb_url: nbParsed.nbUrl, film_key: null, meta: null, meta_status: 'extracting',
+        name_source: nbParsed.manualName ? 'manual' : 'auto',
+      });
+      this.state.waitUntil(this.extractNbMeta(p.id, nbParsed.nbUrl).catch((e) => console.error('nb extract', e)));
+      return;
+    }
+
     const [rawUrl, ...nameParts] = text.split('|');
     const cleanUrl = (rawUrl || '').trim();
     const customName = nameParts.join('|').trim();
@@ -456,7 +499,9 @@ export class BotDO {
         await tg(this.env, 'sendMessage', { chat_id: chatId, text: '✏️ اسم فیلم را به‌صورت متن بفرستید (یا /cancel):' });
         return true;
       }
-      pending.custom_name = text.slice(0, 180);
+      pending.custom_name = text.slice(0, 220);
+      pending.name_source = 'manual';
+      pending.name_truncated = false;
       this.savePending(pending);
       this.setKV(`wait:${uid}`, '');
       await tg(this.env, 'sendMessage', { chat_id: chatId, text: `✅ اسم فیلم تنظیم شد: <b>${escHtml(pending.custom_name)}</b>`, parse_mode: 'HTML' });
@@ -601,6 +646,27 @@ export class BotDO {
 
   optPanelText(p) {
     const kindLabel = { dl: '🌐 لینک مستقیم', tr: '🧲 تورنت', yt: '🎬 یوتیوب', tw: '🎬 ایکس (توییتر)', st: '📡 استریم' }[p.kind] || '🎬 فیلم';
+    let nbLine = '';
+    if (p.nb_url) {
+      if (p.meta_status === 'extracting') {
+        nbLine = '🔎 <b>NaughtyBlog:</b> در حال استخراج اطلاعات فیلم… (می‌توانی همین حالا دانلود را شروع کنی)\n';
+      } else if (p.meta_status === 'failed') {
+        nbLine = `⚠️ <b>NaughtyBlog:</b> استخراج اطلاعات ناموفق بود${p.meta_error ? ` (<code>${escHtml(p.meta_error)}</code>)` : ''}؛ دانلود مگنت بدون اسم خودکار ادامه پیدا می‌کند و لینک NaughtyBlog برای پیش‌نویس نگه داشته می‌شود.\n`;
+      } else if (p.meta_status === 'ok') {
+        const m = p.meta || {};
+        const bits = [m.studio, m.series].filter(Boolean).join(' • ');
+        nbLine = `✅ <b>NaughtyBlog:</b> اطلاعات فیلم گرفته شد${bits ? ` — ${escHtml(bits)}` : ''}${m.date ? ` — ${escHtml(m.date)}` : ''}\n`;
+        if (Array.isArray(m.missing) && m.missing.length) {
+          nbLine += `⚠️ فیلدهای پیدا‌نشده در NaughtyBlog: <code>${escHtml(m.missing.join('، '))}</code>\n`;
+        }
+      }
+      if (p.name_truncated) {
+        nbLine += `⚠️ اسم خودکار طولانی بود و کوتاه شد؛ اسم نهایی فایل: <code>${escHtml(p.custom_name)}</code>\n`;
+      }
+      if (p.name_source === 'manual' && p.custom_name) {
+        nbLine += '✏️ اسم دستی تو روی اسم خودکار NaughtyBlog اولویت دارد.\n';
+      }
+    }
     return (
       `🎛️ <b>گزینه‌های دانلود</b> — ${kindLabel}\n` +
       `━━━━━━━━━━━━━━━━━━\n` +
@@ -608,6 +674,7 @@ export class BotDO {
       (p.kind === 'st' && p.stream ? `📡 <b>کیفیت انتخابی:</b> ${escHtml(p.stream.label || '')} — ${escHtml(p.stream.size_txt || '')}\n` : '') +
       `\n` +
       `✏️ <b>اسم فیلم:</b> ${p.custom_name ? `<code>${escHtml(p.custom_name)}</code>` : '<i>پیش‌فرض</i>'}\n` +
+      nbLine +
       `🖼️ <b>کاور فیلم:</b> ${p.cover_mode === 'auto' ? '😈 جانفدا (اتومات)' : p.cover_file_id ? '✅ دستی تنظیم شده' : '<i>خودکار از فیلم</i>'}\n` +
       `🎙️ <b>زیرنویس فارسی خودکار:</b> ${p.subtitle ? '🟢 روشن' : '🔴 خاموش'}\n` +
       `🎬 <b>اینترو جانفدا:</b> ${p.intro === false ? '🔴 خاموش' : '🟢 روشن'}\n` +
@@ -662,14 +729,20 @@ export class BotDO {
     return { inline_keyboard: rows };
   }
 
-  async createOptPanel({ uid, chat_id, kind, url = '', torrent_file_id = '', title = '', custom_name = '', stream = null }) {
+  async createOptPanel({ uid, chat_id, kind, url = '', torrent_file_id = '', title = '', custom_name = '', stream = null,
+    nb_url = '', film_key = null, meta = null, meta_status = '', meta_error = '', name_source = '', name_truncated = false, nb_pid = '' }) {
     this.cleanupPending();
     const p = {
       id: randomHex(5), uid: String(uid), chat_id, msg_id: 0, kind, url, torrent_file_id,
       title: String(title || 'فیلم').slice(0, 180),
-      custom_name: String(custom_name || '').slice(0, 180),
+      custom_name: String(custom_name || '').slice(0, 220),
       cover_file_id: '', cover_mode: 'auto', subtitle: false, intro: true, outro: true, watermark: true, wm_pos: 'tl', stream, created: Date.now(),
+      nb_url: nb_url || '', film_key: film_key || null, meta: meta || null,
+      meta_status: meta_status || '', meta_error: meta_error || '',
+      name_source: name_source || (custom_name ? 'manual' : 'auto'),
+      name_truncated: !!name_truncated, nb_pid: nb_pid || '',
     };
+    if (p.nb_url && !p.nb_pid) p.nb_pid = p.id;
     const sent = await tg(this.env, 'sendMessage', {
       chat_id, parse_mode: 'HTML', text: this.optPanelText(p), reply_markup: this.optPanelKeyboard(p),
     });
@@ -830,7 +903,7 @@ export class BotDO {
     if (action === 'stream') {
       this.dropPending(pid);
       await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '📡 شروع آنالیز استریم...' });
-      await this.startStreamProbe(uid, chatId, p.url, p.custom_name || '', msgId);
+      await this.startStreamProbe(uid, chatId, p.url, p.custom_name || '', msgId, nbFieldsFrom(p));
       return;
     }
     if (action === 'start') {
@@ -842,19 +915,20 @@ export class BotDO {
         });
       }
       this.dropPending(pid);
-      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🚀 شروع شد!' });
       if (p.kind === 'yt' || p.kind === 'tw') {
-        await tg(this.env, 'editMessageText', {
-          chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
-          text: `🔎 <b>در حال بررسی لینک ${p.kind === 'yt' ? 'یوتیوب' : 'ایکس (توییتر)'} و استخراج کیفیت‌ها...</b>`,
-        });
         const probeId = 'p' + randomHex(5);
         const probe = {
           id: probeId, site: p.kind, url: p.url, custom_name: p.custom_name || '',
           cover_file_id: p.cover_file_id || '', cover_mode: p.cover_mode || '', subtitle: !!p.subtitle, intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false, wm_pos: p.wm_pos || 'tl',
+          ...nbFieldsFrom(p),
           chat_id: chatId, msg_id: msgId, created: Date.now(), options: [],
         };
         this.saveProbe(probe);
+        await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🚀 شروع شد!' });
+        await tg(this.env, 'editMessageText', {
+          chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+          text: `🔎 <b>در حال بررسی لینک ${p.kind === 'yt' ? 'یوتیوب' : 'ایکس (توییتر)'} و استخراج کیفیت‌ها...</b>`,
+        });
         const r = await this.dispatch({ id: probeId, kind: 'mprobe' });
         if (!r.ok) {
           this.dropProbe(probeId);
@@ -868,8 +942,11 @@ export class BotDO {
         kind: p.kind, chat_id: chatId, msg_id: msgId, url: p.url || '',
         torrent_file_id: p.torrent_file_id || '', title: p.title || 'فیلم',
         custom_name: p.custom_name || '', cover_file_id: p.cover_file_id || '',
+        ...nbFieldsFrom(p),
         opts: { subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false, wm_pos: p.wm_pos || 'tl', stream: p.stream || null },
       });
+      this.precreateAuto(j);
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🚀 شروع شد!' });
       await this.updateQueuedMsg(j);
       await this.tick();
       return;
@@ -878,7 +955,7 @@ export class BotDO {
   }
 
   // ==================== Stream Analysis (sprobe) ====================
-  async startStreamProbe(uid, chatId, url, customName = '', editMsgId = 0) {
+  async startStreamProbe(uid, chatId, url, customName = '', editMsgId = 0, nbFields = {}) {
     const text = '📡 <b>در حال آنالیز صفحه استریم...</b>\n🔎 مرورگر مخفی روی سرور گیت‌هاب صفحه را باز می‌کند و کیفیت‌ها و حجم‌ها را پیدا می‌کند.\n⏳ حدود ۱ تا ۲ دقیقه طول می‌کشد.';
     let msgId = editMsgId;
     if (msgId) {
@@ -890,6 +967,7 @@ export class BotDO {
     const probeId = 'p' + randomHex(5);
     this.saveProbe({
       id: probeId, site: 'st', url, custom_name: customName || '', title: '',
+      ...nbFields,
       chat_id: chatId, msg_id: msgId, created: Date.now(), options: [],
     });
     const r = await this.dispatch({ id: probeId, kind: 'sprobe' });
@@ -1225,20 +1303,39 @@ export class BotDO {
   }
 
   // ==================== Job Queue & Auto-Cleanup ====================
-  addJob({ kind, chat_id, msg_id, rid = 0, url = '', torrent_file_id = '', title = '', custom_name = '', cover_file_id = '', opts = {} }) {
+  addJob({ kind, chat_id, msg_id, rid = 0, url = '', torrent_file_id = '', title = '', custom_name = '', cover_file_id = '', opts = {},
+    nb_url = '', film_key = null, meta = null, meta_status = '', meta_error = '', name_source = '', name_truncated = false, nb_pid = '' }) {
     const j = {
-      id: randomHex(6), kind, chat_id, msg_id, rid, url, torrent_file_id, cover_file_id, opts,
-      title: title.slice(0, 180), custom_name: custom_name.slice(0, 180),
+      id: randomHex(6), kind, chat_id, msg_id, rid, url, torrent_file_id, cover_file_id,
+      opts: nb_url ? { ...opts, force_ext: opts.force_ext || '.mp4' } : opts,
+      title: String(title || '').slice(0, 180), custom_name: String(custom_name || '').slice(0, 220),
+      nb_url: nb_url || '', film_key: film_key || null, meta: meta || null,
+      meta_status: meta_status || '', meta_error: meta_error || '',
+      name_source: name_source || '', name_truncated: !!name_truncated, nb_pid: nb_pid || '',
       status: 'queued', created: Date.now(), started: 0, hb: Date.now(), run_id: 0,
     };
     this.saveJob(j);
     return j;
   }
 
+  nbJobDiagLine(j) {
+    if (!j || !j.nb_url) return '';
+    if (j.meta_status === 'extracting') {
+      return '\n🔎 استخراج اطلاعات NaughtyBlog هنوز تمام نشده؛ اسم خودکار به این دانلود نرسید، ولی اطلاعات فیلم هنگام ساخت پیش‌نویس اضافه می‌شود.';
+    }
+    if (j.meta_status === 'failed') {
+      return '\n⚠️ استخراج اطلاعات NaughtyBlog ناموفق بود؛ دانلود بدون اسم خودکار ادامه دارد و لینک NaughtyBlog برای پیش‌نویس نگه داشته شده است.';
+    }
+    if (j.meta_status === 'ok' && j.meta && j.meta.title) {
+      return `\n✅ اطلاعات NaughtyBlog: <b>${escHtml(j.meta.title)}</b>`;
+    }
+    return '';
+  }
+
   async updateQueuedMsg(j) {
     await tg(this.env, 'editMessageText', {
       chat_id: j.chat_id, message_id: j.msg_id, parse_mode: 'HTML',
-      text: `🕒 <b>در صف انتظار...</b>\n📄 <code>${escHtml(j.title)}</code>`,
+      text: `🕒 <b>در صف انتظار...</b>\n📄 <code>${escHtml(j.title)}</code>` + this.nbJobDiagLine(j),
       reply_markup: { inline_keyboard: [[{ text: '❌ لغو', callback_data: `cancel:${j.id}`, style: 'danger' }]] },
     });
   }
@@ -1248,6 +1345,7 @@ export class BotDO {
       try { await this.gh(`/repos/${this.env.GH_REPO}/actions/runs/${j.run_id}/cancel`, { method: 'POST' }); } catch {}
     }
     this.dropJob(j.id);
+    this.cleanupAwaitingAuto(j.id);
     await this.tick();
   }
 
@@ -1285,6 +1383,7 @@ export class BotDO {
                   text: `❌ <b>سرور گیت‌هاب قبل از شروع دانلود متوقف شد</b> (${escHtml(run.conclusion || 'نامشخص')}).\nلینک را دوباره بفرستید.`,
                 });
                 this.dropJob(j.id);
+                this.cleanupAwaitingAuto(j.id);
                 continue;
               }
               const label = run.status === 'queued' || run.status === 'waiting' || run.status === 'pending'
@@ -1292,7 +1391,7 @@ export class BotDO {
                 : '🔧 سرور گیت‌هاب روشن شده و در حال نصب ابزارهاست';
               await tg(this.env, 'editMessageText', {
                 chat_id: j.chat_id, message_id: j.msg_id, parse_mode: 'HTML',
-                text: `🚀 <b>در حال آماده‌سازی سرور گیت‌هاب...</b> (${mins} دقیقه)\n${label}\n📄 <code>${escHtml(j.title)}</code>`,
+                text: `🚀 <b>در حال آماده‌سازی سرور گیت‌هاب...</b> (${mins} دقیقه)\n${label}\n📄 <code>${escHtml(j.title)}</code>` + this.nbJobDiagLine(j),
                 reply_markup: { inline_keyboard: [[{ text: '❌ لغو', callback_data: `cancel:${j.id}`, style: 'danger' }]] },
               });
             }
@@ -1302,9 +1401,11 @@ export class BotDO {
       if (j.status === 'starting' && now - j.started > START_TIMEOUT) {
         await tg(this.env, 'editMessageText', { chat_id: j.chat_id, message_id: j.msg_id, text: '❌ گیت‌هاب این کار را به موقع شروع نکرد.' });
         this.dropJob(j.id);
+        this.cleanupAwaitingAuto(j.id);
       } else if (j.status !== 'starting' && now - (j.hb || now) > HB_TIMEOUT) {
         await tg(this.env, 'editMessageText', { chat_id: j.chat_id, message_id: j.msg_id, text: '❌ ارتباط با سرور گیت‌هاب قطع شد.' });
         this.dropJob(j.id);
+        this.cleanupAwaitingAuto(j.id);
       }
     }
 
@@ -1327,11 +1428,12 @@ export class BotDO {
             chat_id: j.chat_id, message_id: j.msg_id, text: `❌ خطا در ارسال به گیت‌هاب:\n${r.error}`,
           });
           this.dropJob(j.id);
+          this.cleanupAwaitingAuto(j.id);
           continue;
         }
         await tg(this.env, 'editMessageText', {
           chat_id: j.chat_id, message_id: j.msg_id, parse_mode: 'HTML',
-          text: `🚀 <b>در حال آماده‌سازی سرور گیت‌هاب...</b>\n📄 <code>${escHtml(j.title)}</code>`,
+          text: `🚀 <b>در حال آماده‌سازی سرور گیت‌هاب...</b>\n📄 <code>${escHtml(j.title)}</code>` + this.nbJobDiagLine(j),
           reply_markup: { inline_keyboard: [[{ text: '❌ لغو', callback_data: `cancel:${j.id}`, style: 'danger' }]] },
         });
         active++;
@@ -1389,12 +1491,15 @@ export class BotDO {
   loadAuto(jobId) { return this.getJSON(this.autoKey(jobId), null); }
   saveAuto(rec) { rec.updated = Date.now(); this.setJSON(this.autoKey(rec.jobId), rec); }
 
-  async internalCall(binding, fallbackUrl, path, body) {
+  async internalCall(binding, fallbackUrl, path, body, opts = {}) {
     const init = {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-auto-key': this.env.AUTO_KEY || '' },
       body: JSON.stringify(body),
     };
+    if (opts.timeoutMs && typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
+      init.signal = AbortSignal.timeout(opts.timeoutMs);
+    }
     const r = binding && typeof binding.fetch === 'function'
       ? await binding.fetch('https://internal' + path, init)
       : await fetch(fallbackUrl.replace(/\/$/, '') + path, init);
@@ -1405,11 +1510,163 @@ export class BotDO {
     return j;
   }
 
+  // Phase 2: pre-create the automation record at Start so the
+  // /hook/link_done job-drop can never lose film_key/meta before
+  // /hook/done arrives. maybeStartAutomation merges into this record.
+  precreateAuto(j) {
+    if (!j || !j.nb_url || !['tr', 'st', 'dl'].includes(j.kind)) return null;
+    const existing = this.loadAuto(j.id);
+    if (existing) return existing;
+    const rec = {
+      jobId: j.id, chatId: j.chat_id, kind: j.kind, archive: {}, links: null,
+      nb_url: j.nb_url, film_key: j.film_key || null, meta: j.meta || null,
+      meta_status: j.meta_status || '', meta_error: j.meta_error || '',
+      name_source: j.name_source || '', nb_pid: j.nb_pid || '',
+      status: 'awaiting_outputs', created: Date.now(),
+    };
+    this.saveAuto(rec);
+    return rec;
+  }
+
+  cleanupAwaitingAuto(jobId) {
+    const rec = this.loadAuto(jobId);
+    if (rec && rec.status === 'awaiting_outputs') this.delKV(this.autoKey(jobId));
+  }
+
+  // Phase 2 async metadata extraction (post-maker /internal/extract).
+  // Never breaks the magnet flow: failure only marks the panel/job.
+  async extractNbMeta(pid, nbUrl) {
+    let result = null;
+    let error = '';
+    try {
+      if (!this.env.AUTO_KEY) throw new Error('AUTO_KEY روی ورکر دانلودر تنظیم نشده است.');
+      const res = await this.internalCall(
+        this.env.POST_BOT,
+        this.env.POST_BOT_URL || 'https://janfada-post-bot.r-danger7.workers.dev',
+        '/internal/extract',
+        { nb_url: nbUrl },
+        { timeoutMs: 15000 });
+      result = {
+        film_key: res.film_key || null,
+        meta: res.meta ? JSON.parse(JSON.stringify(res.meta)) : null,
+      };
+      if (!result.meta && !result.film_key) throw new Error('پاسخ استخراج خالی بود');
+    } catch (e) {
+      error = (e && (e.name === 'TimeoutError' || e.name === 'AbortError'))
+        ? 'مهلت ۱۵ ثانیه‌ای استخراج تمام شد'
+        : String((e && e.message) || e).slice(0, 300);
+    }
+    await this.applyExtractResult(pid, result, error);
+  }
+
+  async applyExtractResult(pid, result, error) {
+    const clone = (v) => (v ? JSON.parse(JSON.stringify(v)) : null);
+    // 1) Panel still open (same panel, or a successor panel carrying
+    //    nb_pid, e.g. after stream analysis): update it in place.
+    let pending = this.getPending(pid);
+    if (!pending) {
+      for (const k of Object.keys(this.kv)) {
+        if (!k.startsWith('opt:')) continue;
+        const cand = this.getJSON(k, null);
+        if (cand && cand.nb_pid === pid) { pending = this.getPending(cand.id); break; }
+      }
+    }
+    if (pending) {
+      if (result) {
+        pending.film_key = result.film_key;
+        pending.meta = clone(result.meta);
+        pending.meta_status = 'ok';
+        pending.meta_error = '';
+        if (pending.name_source !== 'manual' && result.meta && result.meta.filename) {
+          const s = sanitizeAutoFilename(result.meta.filename);
+          pending.custom_name = s.name;
+          pending.name_truncated = s.truncated;
+        }
+        if (pending.name_source !== 'manual' && result.meta && result.meta.title) {
+          pending.title = String(result.meta.title).slice(0, 180);
+        }
+      } else {
+        pending.meta_status = 'failed';
+        pending.meta_error = error;
+      }
+      this.savePending(pending);
+      await this.editOptPanel(pending);
+      return;
+    }
+    // 2) Probe in flight: carry the metadata to the eventual job/panel.
+    for (const probe of this.probes.values()) {
+      if (probe.nb_pid !== pid) continue;
+      if (result) {
+        probe.film_key = result.film_key;
+        probe.meta = clone(result.meta);
+        probe.meta_status = 'ok';
+        probe.meta_error = '';
+        if (probe.name_source !== 'manual' && result.meta && result.meta.filename && !probe.custom_name) {
+          const s = sanitizeAutoFilename(result.meta.filename);
+          probe.custom_name = s.name;
+          probe.name_truncated = s.truncated;
+        }
+      } else {
+        probe.meta_status = 'failed';
+        probe.meta_error = error;
+      }
+      this.saveProbe(probe);
+      return;
+    }
+    // 3) Download already started (or finished): merge film_key/meta into
+    //    the job and the pre-created automation record so the draft gets
+    //    them. The auto filename deliberately does NOT rename a started
+    //    download; Carter was told that in the queued message.
+    let found = false;
+    let chatId = null;
+    for (const j of this.jobs.values()) {
+      if (j.nb_pid !== pid) continue;
+      found = true;
+      chatId = j.chat_id;
+      if (result) {
+        j.film_key = result.film_key;
+        j.meta = clone(result.meta);
+        j.meta_status = 'ok';
+        j.meta_error = '';
+      } else {
+        j.meta_status = 'failed';
+        j.meta_error = error;
+      }
+      this.saveJob(j);
+    }
+    for (const k of Object.keys(this.kv)) {
+      if (!k.startsWith('auto:')) continue;
+      const rec = this.getJSON(k, null);
+      if (!rec || rec.nb_pid !== pid) continue;
+      found = true;
+      chatId = rec.chatId;
+      if (result) {
+        rec.film_key = result.film_key;
+        rec.meta = clone(result.meta);
+        rec.meta_status = 'ok';
+        rec.meta_error = '';
+      } else {
+        rec.meta_status = 'failed';
+        rec.meta_error = error;
+      }
+      this.saveAuto(rec);
+    }
+    if (error && found && chatId) {
+      await tg(this.env, 'sendMessage', {
+        chat_id: chatId, parse_mode: 'HTML',
+        text: `⚠️ استخراج اطلاعات NaughtyBlog ناموفق بود (<code>${escHtml(error)}</code>)؛ ` +
+          'دانلود فیلم ادامه دارد، ولی اسم خودکار و اطلاعات پیش‌نویس از NaughtyBlog نیامد. ' +
+          'لینک NaughtyBlog نگه داشته شده تا اطلاعات را در پیش‌نویس دستی کامل کنی.',
+      }).catch(() => {});
+    }
+    // Neither panel/probe/job/record: Carter cancelled; drop silently.
+  }
+
   async runAutomation(rec) {
     const archiveChat = Number(this.env.ARCHIVE_CHAT || -1005612062492);
     const o = rec.outputs || {};
     try {
-      if (rec.status === 'done') return rec;
+      if (rec.status === 'done' || rec.status === 'awaiting_outputs') return rec;
       rec.status = 'running'; rec.error = ''; this.saveAuto(rec);
       const missing = [];
       if (!o.screenshot_msg_id) missing.push('اسکرین‌شات');
@@ -1480,17 +1737,28 @@ export class BotDO {
         this.saveAuto(rec);
       }
 
+      const draft = {
+        job_id: rec.jobId,
+        links: rec.links,
+        // Post title is the film title, never the full auto filename.
+        title: (rec.meta && rec.meta.title) || o.title || '',
+      };
+      if (rec.film_key) draft.film_key = rec.film_key;
+      if (rec.nb_url) draft.nb_url = rec.nb_url;
+      if (rec.meta) draft.metadata = rec.meta;
       await this.internalCall(
         this.env.POST_BOT,
         this.env.POST_BOT_URL || 'https://janfada-post-bot.r-danger7.workers.dev',
         '/internal/draft',
-        { job_id: rec.jobId, links: rec.links, title: o.title || '' });
+        draft);
 
       rec.status = 'done'; this.saveAuto(rec);
       await tg(this.env, 'sendMessage', {
         chat_id: rec.chatId, parse_mode: 'HTML',
         text: '🤖✅ <b>اتوماسیون جانفدا کامل شد</b>\n' +
-          'هر ۴ خروجی به ترتیب توی کانال آرشیو ثبت شد، لینک‌ها با ربات اصلی ساخته شد و پیش‌نویس پست توی ربات پست‌ساز آماده‌ست؛ فقط کاور و اطلاعات فیلم مونده 😈',
+          (rec.meta
+            ? 'هر ۴ خروجی به ترتیب توی کانال آرشیو ثبت شد، لینک‌ها با ربات اصلی ساخته شد و پیش‌نویس پست با اطلاعات NaughtyBlog توی ربات پست‌ساز آماده‌ست؛ فقط بررسی و تأییدش مونده 😈'
+            : 'هر ۴ خروجی به ترتیب توی کانال آرشیو ثبت شد، لینک‌ها با ربات اصلی ساخته شد و پیش‌نویس پست توی ربات پست‌ساز آماده‌ست؛ فقط کاور و اطلاعات فیلم مونده 😈'),
       }).catch(() => {});
       return rec;
     } catch (e) {
@@ -1527,6 +1795,15 @@ export class BotDO {
     if (rec && (rec.status === 'done' || rec.status === 'running')) return true;
     if (!rec) {
       rec = { jobId: job.id, chatId: job.chat_id, kind: job.kind, archive: {}, links: null, created: Date.now() };
+    }
+    // Merge into the pre-created (awaiting_outputs) record: keep archive
+    // posts / links / film_key / meta already stored; fill gaps from job.
+    rec.chatId = rec.chatId || job.chat_id;
+    rec.kind = rec.kind || job.kind;
+    rec.archive = rec.archive || {};
+    if (!('links' in rec)) rec.links = null;
+    for (const f of ['nb_url', 'film_key', 'meta', 'meta_status', 'meta_error', 'name_source', 'nb_pid']) {
+      if ((rec[f] === undefined || rec[f] === null || rec[f] === '') && job[f]) rec[f] = job[f];
     }
     rec.outputs = outputs;
     rec.status = 'pending';
@@ -1592,18 +1869,31 @@ export class BotDO {
 
     const j = this.jobs.get(id);
     if (!j) {
+      if (path === '/hook/fail') {
+        this.cleanupAwaitingAuto(id);
+        return json({ stop: true });
+      }
       // Retried done-hook after the job was dropped: resume automation
       // from its dedupe record instead of duplicating archive posts.
       if (path === '/hook/done') {
         // Normal film path: /hook/link_done already dropped the job before
-        // /hook/done arrives, so create the automation record from the
-        // outputs payload itself (chat_id/kind sent by the runner).
+        // /hook/done arrives. Phase 2 pre-creates the record at Start
+        // (film_key/meta survive the job-drop); load and merge into it.
+        // Only if no record exists, create one from the outputs payload
+        // itself (chat_id/kind/nb fields sent by the runner).
         let rec = this.loadAuto(id);
         if (!rec && d.outputs && ['tr', 'st', 'dl'].includes(d.kind) &&
             String(d.chat_id) === String(this.env.ADMIN_ID || '')) {
-          rec = { jobId: id, chatId: d.chat_id, kind: d.kind, archive: {}, links: null, created: Date.now() };
+          rec = {
+            jobId: id, chatId: d.chat_id, kind: d.kind, archive: {}, links: null,
+            nb_url: d.nb_url || '', film_key: d.film_key || null, meta: d.meta || null,
+            created: Date.now(),
+          };
         }
         if (rec && rec.status !== 'done' && rec.status !== 'running') {
+          if (!rec.nb_url && d.nb_url) rec.nb_url = d.nb_url;
+          if (!rec.film_key && d.film_key) rec.film_key = d.film_key;
+          if (!rec.meta && d.meta) rec.meta = d.meta;
           if (d.outputs) rec.outputs = d.outputs;
           rec.status = 'pending';
           this.saveAuto(rec);
@@ -1643,6 +1933,7 @@ export class BotDO {
     if (path === '/hook/done' || path === '/hook/fail') {
       const jobCopy = { ...j };
       this.dropJob(j.id);
+      if (path === '/hook/fail') this.cleanupAwaitingAuto(j.id);
       await this.tick();
       if (path === '/hook/done') {
         try { this.maybeStartAutomation(jobCopy, d.outputs); }
@@ -1815,6 +2106,72 @@ function mimeFor(name) {
 }
 
 // ==================== Helpers ====================
+// Phase 2 intake parser (pure; unit-tested). Finds magnet + NaughtyBlog
+// tokens anywhere in the message; an existing '| name' suffix is the
+// manual name override. Magnet/NB tokens stop at '|' so 'magnet | name'
+// keeps working exactly as before.
+export function parseNbMagnetMessage(text) {
+  const raw = String(text || '');
+  const stripTrail = (t) => t.replace(/[)\]}>"'.,;:!?]+$/, '');
+  const magnets = [...raw.matchAll(/magnet:\?[^\s|]+/gi)].map((m) => stripTrail(m[0]));
+  const nbUrls = [...raw.matchAll(/https?:\/\/[^\s|]*naughtyblog\.[^\s|]+/gi)].map((m) => stripTrail(m[0]));
+  const rest = raw
+    .replace(/magnet:\?[^\s|]+/gi, ' ')
+    .replace(/https?:\/\/[^\s|]*naughtyblog\.[^\s|]+/gi, ' ');
+  let manualName = '';
+  const pipe = rest.indexOf('|');
+  if (pipe >= 0) manualName = rest.slice(pipe + 1).trim();
+  return {
+    magnets,
+    nbUrls,
+    magnet: magnets[0] || '',
+    nbUrl: nbUrls[0] || '',
+    manualName,
+    multiple: magnets.length > 1 || nbUrls.length > 1,
+    phase2: magnets.length === 1 && nbUrls.length === 1,
+  };
+}
+
+// Phase 2 auto filename (pure; unit-tested). Sanitized in the worker so
+// the panel shows the exact final name the runner will use: illegal /
+// control chars -> '_', spaces collapsed, '@', '&', ',' and '-' kept,
+// extension always .mp4, stem capped at 200 chars with an explicit
+// truncation flag (never silent).
+export function sanitizeAutoFilename(name) {
+  let stem = String(name || '').trim()
+    .replace(/\.(mp4|mkv|mov|webm|avi|m4v|flv|ts|mpeg|mpg)$/i, '');
+  stem = stem
+    .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/^[ ._]+|[ ._]+$/g, '');
+  if (!stem) stem = 'video';
+  const truncated = stem.length > 200;
+  if (truncated) stem = stem.slice(0, 200).trimEnd();
+  return { name: stem + '.mp4', truncated };
+}
+
+function magnetTitle(magnet, manualName) {
+  if (manualName) return manualName;
+  const dn = /[?&]dn=([^&]+)/i.exec(magnet || '');
+  if (dn) { try { return decodeURIComponent(dn[1].replace(/\+/g, ' ')); } catch {} }
+  return 'Torrent';
+}
+
+// NB metadata fields carried across panel -> probe -> job hops.
+function nbFieldsFrom(x) {
+  if (!x) return {};
+  return {
+    nb_url: x.nb_url || '',
+    film_key: x.film_key || null,
+    meta: x.meta || null,
+    meta_status: x.meta_status || '',
+    meta_error: x.meta_error || '',
+    name_source: x.name_source || '',
+    name_truncated: !!x.name_truncated,
+    nb_pid: x.nb_pid || '',
+  };
+}
+
 function detectMediaSite(u) {
   try {
     const h = new URL(u).hostname.toLowerCase();
