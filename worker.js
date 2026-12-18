@@ -17,7 +17,7 @@ const LINK_MAX = 2000 * 1024 * 1024;
 const SUBREQUEST_BUDGET = 46;
 const NEVER_SEC = 4102444800; // 2100-01-01 (0 hours = never delete)
 const OPT_TTL = 2 * 3600 * 1000; // pending per-link options panel lifetime
-const STREAM_MIN_BYTES = 100 * 1024 * 1024; // stream: hide videos <= 100 MB (junk/previews)
+const STREAM_MIN_BYTES = 20 * 1024 * 1024; // stream: hide videos <= 20 MB (junk/previews)
 const AI_DAILY_NEURON_CAP = 9500; // stay inside the 10,000/day free allocation
 const WHISPER_NEURONS_PER_MIN = 46.63;
 const M2M100_NEURONS_PER_M_TOKENS = 31050;
@@ -294,7 +294,7 @@ export class BotDO {
           '🎬 <b>یوتیوب و ایکس (توییتر):</b>\n' +
           '• لینک ویدیو را بفرستید، گزینه‌ها را تنظیم کنید و بعد کیفیت را با <b>حجم دقیق</b> انتخاب کنید.\n\n' +
           '📡 <b>استریم:</b>\n' +
-          '• لینک صفحه‌ای که دکمه دانلود ندارد و فقط پخش می‌کند را با <code>/stream لینک</code> بفرستید؛ کیفیت‌ها با حجم (فقط بالای ۱۰۰ مگابایت) نمایش داده می‌شوند.\n\n' +
+          '• لینک صفحه‌ای که دکمه دانلود ندارد و فقط پخش می‌کند را با <code>/stream لینک</code> بفرستید؛ کیفیت‌ها با حجم (فقط بالای ۲۰ مگابایت) نمایش داده می‌شوند.\n\n' +
           '🧲 <b>تورنت:</b>\n' +
           '• لینک مگنت (<code>magnet:?...</code>) یا فایل <code>.torrent</code> بفرستید.\n\n' +
           '🔗 <b>تبدیل فایل به لینک مستقیم:</b>\n' +
@@ -892,14 +892,14 @@ export class BotDO {
       text: o.btn, callback_data: `stdl:${p.id}:${all.indexOf(o)}`, style: 'primary',
     }]);
     if (!showAll && all.length > big.length) {
-      rows.push([{ text: `👁️ نمایش بقیه (${all.length - big.length} ویدیوی زیر ۱۰۰ مگابایت)`, callback_data: `stdl:${p.id}:all`, style: 'success' }]);
+      rows.push([{ text: `👁️ نمایش بقیه (${all.length - big.length} ویدیوی زیر ۲۰ مگابایت)`, callback_data: `stdl:${p.id}:all`, style: 'success' }]);
     }
     rows.push([{ text: '❌ لغو دانلود', callback_data: `stdl:${p.id}:cancel`, style: 'danger' }]);
     const head = big.length
       ? `📡 <b>${escHtml(p.title || 'فیلم استریم')}</b>\n` +
         (p.duration ? `⏱ مدت‌زمان: <code>${escHtml(p.duration)}</code>\n` : '') +
-        `\n🎬 کیفیت‌های بالای ۱۰۰ مگابایت (${big.length} مورد) — کیفیت و حجم را چک کنید و انتخاب کنید:`
-      : `📡 <b>${escHtml(p.title || 'فیلم استریم')}</b>\n\n⚠️ هیچ ویدیویی بالای ۱۰۰ مگابایت پیدا نشد.\n${all.length ? 'فقط ویدیوهای کوچک پیدا شد؛ اگر خواستید با دکمه زیر ببینیدشان:' : ''}`;
+        `\n🎬 کیفیت‌های بالای ۲۰ مگابایت (${big.length} مورد) — کیفیت و حجم را چک کنید و انتخاب کنید:`
+      : `📡 <b>${escHtml(p.title || 'فیلم استریم')}</b>\n\n⚠️ هیچ ویدیویی بالای ۲۰ مگابایت پیدا نشد.\n${all.length ? 'فقط ویدیوهای کوچک پیدا شد؛ اگر خواستید با دکمه زیر ببینیدشان:' : ''}`;
     await tg(this.env, 'editMessageText', {
       chat_id: p.chat_id, message_id: p.msg_id, parse_mode: 'HTML',
       text: head, reply_markup: { inline_keyboard: rows },
