@@ -477,6 +477,7 @@ def sniff_stream(url, diag=None):
     from playwright.sync_api import sync_playwright
     found, order = {}, []
     resp_map, frame_of = {}, {}
+    stats = {"responses": 0, "play": False, "gate": False, "html_hits": 0, "attempts": 0}
     first_found, first_stream = [None], [None]
 
     def kind_of(u, ct=""):
@@ -544,6 +545,7 @@ def sniff_stream(url, diag=None):
                     pass
 
             def on_response(resp):
+                stats["responses"] += 1
                 try:
                     ct = resp.headers.get("content-type", "")
                     if kind_of(resp.url, ct) == "hls" and (resp.url in found or MEDIA_RE.search(resp.url) or "mpegurl" in ct.lower()):
@@ -561,21 +563,49 @@ def sniff_stream(url, diag=None):
             except Exception:
                 pass
             orig_host = urllib.parse.urlparse(url).netloc
+            GATE_JS = """() => { let n=0;
+              const words = ['accept','agree','i am 18','i\'m 18','over 18','enter','continue','yes','ok','got it','allow all','تأیید','ورود','قبول'];
+              document.querySelectorAll('button,a,[role=button],input[type=button],input[type=submit]').forEach(e=>{
+                try { const t=(e.innerText||e.value||'').trim().toLowerCase();
+                  if (t && t.length<40 && words.some(w=>t===w||t.startsWith(w))) { e.click(); n++; } } catch(err){} });
+              return n; }"""
+            def dismiss_gates():
+                for fr in list(page.frames):
+                    try:
+                        if fr.evaluate(GATE_JS):
+                            stats["gate"] = True
+                    except Exception:
+                        pass
             start, clicks = time.time(), 0
             PLAY = [".vjs-big-play-button", ".jw-icon-display", ".jw-display-icon-container",
                     ".plyr__control--overlaid", ".fp-play", ".mejs__overlay-button",
                     "button[aria-label*='play' i]", "[class*='play-button']", "[class*='playButton']",
                     "[class*='btn-play']", "[id*='play']", ".play", "video"]
+            stats["attempts"] = 1
             while True:
                 el = time.time() - start
                 if el > 30:
+                    if not found and stats["attempts"] == 1:
+                        # Flaky pages (age/consent gate, slow player): one
+                        # reload attempt, only when nothing was captured.
+                        stats["attempts"] = 2
+                        clicks, start = 0, time.time()
+                        try:
+                            page.reload(wait_until="domcontentloaded", timeout=30000)
+                        except Exception:
+                            try:
+                                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                            except Exception:
+                                pass
+                        continue
                     break
                 if first_stream[0] and time.time() - first_stream[0] > 6 and el > 8:
                     break
                 if first_found[0] and time.time() - first_found[0] > 15 and el > 14:
                     break
-                if clicks < 3 and el > 2 + clicks * 5:
+                if clicks < 6 and el > 2 + clicks * 5:
                     clicks += 1
+                    dismiss_gates()
                     for fr in list(page.frames):
                         try:
                             fr.evaluate("() => document.querySelectorAll('video,audio').forEach(v=>{try{v.muted=true;const p=v.play();if(p&&p.catch)p.catch(()=>{});}catch(e){}})")
@@ -587,6 +617,7 @@ def sniff_stream(url, diag=None):
                                     h = fr.query_selector(sel)
                                     if h and h.is_visible():
                                         h.click(timeout=1500, force=True)
+                                        stats["play"] = True
                                         break
                                 except Exception:
                                     pass
@@ -607,10 +638,30 @@ def sniff_stream(url, diag=None):
                         add(src, {"referer": fr.url})
                 except Exception:
                     pass
+            if not found:
+                # Last resort: scan page/frame HTML for stream URLs embedded
+                # in player config JSON (common when player never autoplays).
+                for fr in list(page.frames):
+                    try:
+                        html = fr.content() or ""
+                    except Exception:
+                        continue
+                    html = html.replace("\\/", "/").replace("&amp;", "&")
+                    for m in re.finditer(r"https?://[^\s\"\'<>]+?\.(?:m3u8|mpd|mp4)(?:\?[^\s\"\'<>]*)?", html):
+                        u = m.group(0)
+                        if not SEG_RE.search(u):
+                            stats["html_hits"] += 1
+                            add(u, {"referer": fr.url})
             try:
                 title = page.title() or ""
             except Exception:
                 pass
+            if diag is not None:
+                diag.append(f"sniff: host={urllib.parse.urlparse(page.url).netloc} "
+                            f"title={(title or '-')[:40]!r} responses={stats['responses']} "
+                            f"play={'yes' if stats['play'] else 'no'} "
+                            f"gate={'yes' if stats['gate'] else 'no'} "
+                            f"html_hits={stats['html_hits']} attempts={stats['attempts']}")
             bodies = {}
             for u, r in list(resp_map.items())[:40]:
                 try:
@@ -787,7 +838,7 @@ def _diag_txt(diag):
         d = re.sub(r"https?://\S+", "<url>", str(d))[:180]
         if d and d not in out:
             out.append(d)
-    return "\n".join(out[-6:])
+    return "\n".join(out[-8:])
 
 
 def run_sprobe(url, cookies_text):
@@ -1225,13 +1276,78 @@ class Aria2:
         self.proc.kill()
 
 
+
+def download_direct_requests(job, aria_err=""):
+    """Fallback direct download with browser-like headers (no HEAD: some
+    hosts answer 410 to HEAD/range probes but serve GET fine)."""
+    dl_dir = WORK / "dl"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    url = job["url"]
+    origin = "{0.scheme}://{0.netloc}/".format(urllib.parse.urlparse(url))
+    headers = {"User-Agent": STREAM_UA, "Accept": "*/*",
+               "Accept-Language": "en-US,en;q=0.9", "Referer": origin}
+    last = aria_err
+    for attempt in (1, 2):
+        try:
+            with requests.get(url, headers=headers, stream=True,
+                              timeout=(20, 120), allow_redirects=True) as r:
+                host = urllib.parse.urlparse(r.url).netloc
+                print(f"[dl] requests attempt={attempt} status={r.status_code} host={host}", flush=True)
+                if r.status_code != 200:
+                    last = f"requests status={r.status_code} host={host}"
+                    continue
+                name = job.get("custom_name")
+                if not name:
+                    cd = r.headers.get("content-disposition", "")
+                    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)', cd)
+                    name = urllib.parse.unquote(m.group(1)) if m else \
+                        urllib.parse.unquote(urllib.parse.urlparse(r.url).path.rsplit("/", 1)[-1]) or "file.mp4"
+                out = dl_dir / safe_filename(name, fallback_ext=".mp4")
+                total = int(r.headers.get("content-length") or 0)
+                done, last_ui, last_hb = 0, 0.0, 0.0
+                t0 = time.time()
+                with open(out, "wb") as f:
+                    for chunk in r.iter_content(1024 * 256):
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        done += len(chunk)
+                        now = time.time()
+                        if now - last_hb >= 15:
+                            if hook("/hook/hb", {"status": "downloading"}).get("stop"):
+                                sys.exit(0)
+                            last_hb = now
+                        if now - last_ui >= 4:
+                            speed = done / max(1.0, now - t0)
+                            edit_progress(job["chat_id"], job["msg_id"],
+                                          job.get("custom_name") or job["title"],
+                                          "⬇️ در حال دانلود لینک مستقیم...", done, total, speed, None)
+                            last_ui = now
+                if done > 0:
+                    return [out]
+                last = "requests: empty body"
+        except SystemExit:
+            raise
+        except Exception as e:
+            last = f"requests {type(e).__name__}: {str(e)[:120]}"
+            print(f"[dl] {last}", flush=True)
+        time.sleep(2)
+    raise RuntimeError(f"دانلود لینک مستقیم ناموفق بود ({last}). "
+                       "اگر لینک نیاز به لاگین/کوکی دارد، از مرورگر کوکی بفرستید.")
+
+
 def download_with_aria2(job, cfg):
     dl_dir = WORK / "dl"
     a = Aria2(dl_dir)
     try:
         if KIND == "dl":
             threads = max(1, min(16, int(cfg.get("threads", 8))))
-            opts = {"split": str(threads), "max-connection-per-server": str(threads), "min-split-size": "1M"}
+            origin = "{0.scheme}://{0.netloc}/".format(urllib.parse.urlparse(job["url"]))
+            # Many file hosts 403/410 aria2's default UA / missing Referer
+            # (hotlink protection) while the same link works in a browser.
+            opts = {"split": str(threads), "max-connection-per-server": str(threads), "min-split-size": "1M",
+                    "user-agent": STREAM_UA, "referer": origin,
+                    "header": ["Accept: */*", "Accept-Language: en-US,en;q=0.9"]}
             if job.get("custom_name"):
                 # Safe temp name only; the true filename is set before upload.
                 opts["out"] = safe_filename(job["custom_name"], fallback_ext=".mp4")
@@ -1260,7 +1376,12 @@ def download_with_aria2(job, cfg):
             if status == "complete":
                 break
             if status == "error":
-                raise RuntimeError(st.get("errorMessage") or "aria2 download error")
+                err = st.get("errorMessage") or "aria2 download error"
+                if KIND == "dl":
+                    print(f"[dl] aria2 failed ({err}); falling back to requests", flush=True)
+                    a.close()
+                    return download_direct_requests(job, err)
+                raise RuntimeError(err)
 
             now = time.time()
             if now - last_hb >= 15:
