@@ -299,6 +299,7 @@ def download_with_ytdlp(job, cookies_text):
     tmpl = "YTPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s"
     cmd = [
         sys.executable, "-m", "yt_dlp", "--no-playlist", "--newline", "--no-colors", "--no-warnings",
+        "--ignore-config", "--user-agent", STREAM_UA,
         "--progress", "--progress-template", f"download:{tmpl}",
         "-f", fmt, "-P", str(out_dir), "-o", "%(title).120B.%(ext)s",
         "-N", "4", "--retries", "10", "--fragment-retries", "10",
@@ -373,12 +374,37 @@ def stream_option(label, size, approx, spec):
     }
 
 
+def http_size(url, headers=None):
+    """Real file size via a 1-byte Range GET (Lagor format_sizes port).
+    Some extractors (e.g. PornHub mp4) report no filesize/tbr at all."""
+    try:
+        h = dict(headers or {})
+        h.setdefault("User-Agent", STREAM_UA)
+        h["Range"] = "bytes=0-0"
+        r = requests.get(url, headers=h, timeout=15, stream=True)
+        cr, cl, st = r.headers.get("Content-Range", ""), r.headers.get("Content-Length"), r.status_code
+        r.close()
+        m = re.search(r"/(\d+)$", cr)
+        if st == 206 and m:
+            return int(m.group(1))
+        if st == 200 and cl and int(cl) > 100_000:
+            return int(cl)
+    except Exception:
+        pass
+    return 0
+
+
 def ytdlp_stream_options(url, cookies_text, diag=None):
-    """Fast path: yt-dlp generic/specific extractor. Returns (title, dur, options)."""
-    cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings", "-J"] \
+    """Fast path: yt-dlp generic/specific extractor. Returns (title, dur, options).
+    Args mirror Lagor's probe_ytdlp exactly (browser UA + --ignore-config);
+    without the UA some extractors (PornHub) get blocked/age-gated pages.
+    PornHub's extractor also downloads with impersonate=True, which needs
+    the curl-cffi extra installed on the runner (workflow pip line)."""
+    cmd = [sys.executable, "-m", "yt_dlp", "-J", "--no-warnings", "--no-playlist",
+           "--ignore-config", "--user-agent", STREAM_UA] \
         + write_cookies_file(cookies_text) + ["--", url]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, errors="replace")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=75, errors="replace")
         if r.returncode != 0:
             err1 = ((r.stderr or "").strip().splitlines() or [""])[-1][:160]
             print(f"[sprobe] yt-dlp rc={r.returncode} err={err1}", flush=True)
@@ -416,11 +442,30 @@ def ytdlp_stream_options(url, cookies_text, diag=None):
         sc = (1 if f.get("ext") == "mp4" else 0, f.get("tbr") or 0)
         if h not in vids or sc > vids[h][0]:
             vids[h] = (sc, f)
+    # Sizes first: formats with no filesize/tbr (PornHub mp4) would get
+    # size=0 and be hidden by the Worker's >20MB filter; probe the real
+    # size with a Range request like Lagor does.
+    heights = sorted(vids.keys(), reverse=True)[:10]
+    sz_map = {h: est_size(vids[h][1], dur) for h in heights}
+    want = {h: vids[h][1] for h in heights
+            if not sz_map[h] and (vids[h][1].get("url") or "").startswith("http")
+            and "m3u8" not in (vids[h][1].get("protocol") or "")
+            and "dash" not in (vids[h][1].get("protocol") or "")}
+    if want:
+        try:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                probed = dict(zip(want.keys(), ex.map(
+                    lambda f: http_size(f["url"], f.get("http_headers")), want.values())))
+            for h, b in probed.items():
+                if b:
+                    sz_map[h] = b
+        except Exception:
+            pass
     options = []
-    for h in sorted(vids.keys(), reverse=True)[:10]:
+    for h in heights:
         f = vids[h][1]
-        sz = est_size(f, dur)
-        approx = not f.get("filesize")
+        sz = sz_map[h]
+        approx = not f.get("filesize") and h not in want
         if f.get("acodec") in (None, "none") and best_audio:
             sz += best_audio_sz
             fmt = f"{f.get('format_id')}+{best_audio.get('format_id')}/best"
@@ -532,6 +577,19 @@ def sniff_stream(url, diag=None):
             ctx = browser.new_context(user_agent=STREAM_UA, ignore_https_errors=True,
                                       viewport={"width": 1366, "height": 768}, locale="en-US")
             page = ctx.new_page()
+            _host = urllib.parse.urlparse(url).netloc.lower()
+            if "pornhub" in _host:
+                # Same age-gate cookies yt-dlp's PornHub extractor sets;
+                # without them the player may never load behind the modal.
+                try:
+                    ctx.add_cookies([
+                        {"name": n, "value": v, "domain": "." + _host.split(":")[0].removeprefix("www."),
+                         "path": "/"}
+                        for n, v in (("age_verified", "1"), ("accessAgeDisclaimerPH", "1"),
+                                     ("accessAgeDisclaimerUK", "1"), ("accessPH", "1"),
+                                     ("platform", "pc"))])
+                except Exception:
+                    pass
             ctx.on("page", lambda pg: pg.close() if pg is not page else None)
             ctx.route("**/*", lambda r: r.abort() if r.request.resource_type in ("image", "font")
                       else r.continue_())
@@ -564,7 +622,7 @@ def sniff_stream(url, diag=None):
                 pass
             orig_host = urllib.parse.urlparse(url).netloc
             GATE_JS = """() => { let n=0;
-              const words = ['accept','agree','i am 18','i\'m 18','over 18','enter','continue','yes','ok','got it','allow all','تأیید','ورود','قبول'];
+              const words = ['accept','agree','i am 18','i\'m 18','over 18','18 or older','enter','continue','yes','ok','got it','allow all','i confirm','تأیید','ورود','قبول'];
               document.querySelectorAll('button,a,[role=button],input[type=button],input[type=submit]').forEach(e=>{
                 try { const t=(e.innerText||e.value||'').trim().toLowerCase();
                   if (t && t.length<40 && words.some(w=>t===w||t.startsWith(w))) { e.click(); n++; } } catch(err){} });
@@ -580,7 +638,8 @@ def sniff_stream(url, diag=None):
             PLAY = [".vjs-big-play-button", ".jw-icon-display", ".jw-display-icon-container",
                     ".plyr__control--overlaid", ".fp-play", ".mejs__overlay-button",
                     "button[aria-label*='play' i]", "[class*='play-button']", "[class*='playButton']",
-                    "[class*='btn-play']", "[id*='play']", ".play", "video"]
+                    "[class*='btn-play']", "[class*='bigPlay']", ".mgp_bigPlay",
+                    "[id*='play']", ".play", "video"]
             stats["attempts"] = 1
             while True:
                 el = time.time() - start
@@ -638,20 +697,29 @@ def sniff_stream(url, diag=None):
                         add(src, {"referer": fr.url})
                 except Exception:
                     pass
-            if not found:
-                # Last resort: scan page/frame HTML for stream URLs embedded
-                # in player config JSON (common when player never autoplays).
-                for fr in list(page.frames):
-                    try:
-                        html = fr.content() or ""
-                    except Exception:
-                        continue
-                    html = html.replace("\\/", "/").replace("&amp;", "&")
-                    for m in re.finditer(r"https?://[^\s\"\'<>]+?\.(?:m3u8|mpd|mp4)(?:\?[^\s\"\'<>]*)?", html):
-                        u = m.group(0)
-                        if not SEG_RE.search(u):
-                            stats["html_hits"] += 1
-                            add(u, {"referer": fr.url})
+            # Scan page/frame HTML for stream URLs embedded in player config
+            # JSON (e.g. PornHub flashvars mediaDefinitions): playlists are
+            # always scanned (the player may never request them before a
+            # play click that the gate blocked); mp4 only when nothing was
+            # captured, to avoid junk preview files.
+            _scan_ext = "m3u8|mpd|mp4" if not found else "m3u8|mpd"
+            for fr in list(page.frames):
+                try:
+                    html = fr.content() or ""
+                except Exception:
+                    continue
+                html = html.replace("\\/", "/").replace("&amp;", "&")
+                _origin = ""
+                try:
+                    _pu = urllib.parse.urlparse(fr.url)
+                    _origin = f"{_pu.scheme}://{_pu.netloc}" if _pu.netloc else ""
+                except Exception:
+                    pass
+                for m in re.finditer(r"https?://[^\s\"\'<>]+?\.(?:" + _scan_ext + r")(?:\?[^\s\"\'<>]*)?", html):
+                    u = m.group(0)
+                    if u not in found and not SEG_RE.search(u):
+                        stats["html_hits"] += 1
+                        add(u, {"referer": fr.url, **({"origin": _origin} if _origin else {})})
             try:
                 title = page.title() or ""
             except Exception:
@@ -749,6 +817,13 @@ def enrich_stream_candidates(cands, cookie):
                 if not txt:
                     r = requests.get(c["url"], headers=headers, timeout=15)
                     if not r.ok:
+                        # Keep it as an unknown-size option (download uses
+                        # ffmpeg with the same headers) instead of reporting
+                        # "nothing found" for a real stream.
+                        if ("HLS", 0) not in seen:
+                            seen.add(("HLS", 0))
+                            options.append(stream_option("HLS", 0, True,
+                                {"type": "hls", "url": c["url"], "duration": 0, **spec_base}))
                         continue
                     txt, base = r.text, r.url
                 if "#EXTM3U" not in txt:
@@ -790,6 +865,10 @@ def enrich_stream_candidates(cands, cookie):
             elif c["kind"] == "dash":
                 r = requests.get(c["url"], headers=headers, timeout=20)
                 if not r.ok:
+                    if ("DASH", 0) not in seen:
+                        seen.add(("DASH", 0))
+                        options.append(stream_option("DASH", 0, True,
+                            {"type": "dash", "url": c["url"], "duration": 0, **spec_base}))
                     continue
                 dur_m = re.search(r'mediaPresentationDuration="PT(?:(\d+)H)?(?:(\d+)M)?([\d.]+)S"', r.text)
                 dur = 0
@@ -884,7 +963,9 @@ def run_sprobe(url, cookies_text):
                 options.append(o)
         dur = res["dur"] or max((o["spec"].get("duration") or 0 for o in options), default=0)
         options.sort(key=lambda o: -o["size"])
-        diag.append(f"total: options={len(options)} in {int(time.time() - t0)}s")
+        diag.append(f"total: options={len(options)} "
+                    f"unknown_size={sum(1 for o in options if not o['size'])} "
+                    f"in {int(time.time() - t0)}s")
         print("[sprobe] " + " | ".join(diag), flush=True)
         if not options:
             hook("/hook/probe_done", {"error": "هیچ استریم ویدیویی در این صفحه پیدا نشد. "

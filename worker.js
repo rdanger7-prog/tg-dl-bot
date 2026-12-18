@@ -883,10 +883,13 @@ export class BotDO {
     }
   }
 
-  // Only videos > 100 MB are shown (the rest is junk/previews); a button reveals the rest.
+  // Only known-size videos <= 20 MB are hidden (junk/previews); a button
+  // reveals them. Unknown-size options (size 0, e.g. PornHub mp4 formats
+  // with no filesize) are shown by default, labelled «حجم نامشخص» —
+  // hiding them made real films look like "nothing found".
   async sendStreamOptions(p, showAll = false) {
     const all = p.options || [];
-    const big = all.filter((o) => (o.size || 0) > STREAM_MIN_BYTES);
+    const big = all.filter((o) => !(o.size > 0) || o.size > STREAM_MIN_BYTES);
     const shown = showAll ? all : big;
     const rows = shown.map((o) => [{
       text: o.btn, callback_data: `stdl:${p.id}:${all.indexOf(o)}`, style: 'primary',
@@ -898,7 +901,7 @@ export class BotDO {
     const head = big.length
       ? `📡 <b>${escHtml(p.title || 'فیلم استریم')}</b>\n` +
         (p.duration ? `⏱ مدت‌زمان: <code>${escHtml(p.duration)}</code>\n` : '') +
-        `\n🎬 کیفیت‌های بالای ۲۰ مگابایت (${big.length} مورد) — کیفیت و حجم را چک کنید و انتخاب کنید:`
+        `\n🎬 کیفیت‌های پیدا‌شده (${big.length} مورد) — کیفیت و حجم را چک کنید و انتخاب کنید:`
       : `📡 <b>${escHtml(p.title || 'فیلم استریم')}</b>\n\n⚠️ هیچ ویدیویی بالای ۲۰ مگابایت پیدا نشد.\n${all.length ? 'فقط ویدیوهای کوچک پیدا شد؛ اگر خواستید با دکمه زیر ببینیدشان:' : ''}`;
     await tg(this.env, 'editMessageText', {
       chat_id: p.chat_id, message_id: p.msg_id, parse_mode: 'HTML',
