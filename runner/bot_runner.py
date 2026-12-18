@@ -1558,7 +1558,7 @@ def quality_label(h):
 def _extract_frame(video_path, t, out_path, w, h):
     subprocess.run(
         ["ffmpeg", "-y", "-ss", f"{t:.2f}", "-i", str(video_path),
-         "-frames:v", "1", "-q:v", "3", "-vf",
+         "-frames:v", "1", "-q:v", "2", "-vf",
          f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
          str(out_path)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
@@ -1579,14 +1579,74 @@ def _lerp(a, b, t):
     return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
+def _header_banner(width):
+    """Carter's approved Janfada header banner (assets/header-janfada.b64),
+    scaled to the sheet width with high-quality resampling."""
+    try:
+        asset = Path(__file__).resolve().parent.parent / "assets" / "header-janfada.b64"
+        raw = WORK / "header-janfada.png"
+        raw.write_bytes(base64.b64decode(asset.read_text().strip()))
+        with Image.open(raw) as im:
+            banner = im.convert("RGB")
+        h = round(banner.height * width / banner.width)
+        return banner.resize((width, h), Image.LANCZOS)
+    except Exception:
+        return Image.new("RGB", (width, round(width * 260 / 1912)), (16, 14, 72))
+
+
+def _draw_film_info_box(draw, box, info, dur):
+    """FILM INFO box in the banner's empty middle (approved preview-13 style)."""
+    x0, y0, x1, y1 = box
+    gold = (202, 172, 102)
+    draw.rounded_rectangle([x0, y0, x1, y1], 18, fill=(13, 12, 56, 255),
+                           outline=gold, width=3)
+    title_h = 50
+    # title band (clipped to the rounded box by overdrawing corners' radius)
+    draw.rounded_rectangle([x0 + 2, y0 + 2, x1 - 2, y0 + title_h], 16,
+                           fill=(57, 31, 138, 255))
+    draw.rectangle([x0 + 2, y0 + title_h - 16, x1 - 2, y0 + title_h],
+                   fill=(57, 31, 138, 255))
+    draw.line([(x0 + 2, y0 + title_h), (x1 - 2, y0 + title_h)], fill=gold, width=2)
+    draw.text(((x0 + x1) / 2, y0 + title_h / 2 + 2), "F I L M   I N F O",
+              font=load_font(30, bold=True), fill=(240, 205, 120), anchor="mm")
+    rows = [
+        ("Duration:", fmt_ts(dur)),
+        ("Size:", human_size(info["size"])),
+        ("Resolution:", f"{info['width']}x{info['height']} \u2022 {quality_label(info['height'])}"),
+        ("Codec:", f"{info['vcodec']} / {info['acodec']}"),
+    ]
+    label_font = load_font(30)
+    value_font = load_font(33, bold=True)
+    top = y0 + title_h
+    row_h = (y1 - top) / len(rows)
+    for i, (label, value) in enumerate(rows):
+        cy = top + row_h * (i + 0.5)
+        if i:
+            draw.line([(x0 + 18, top + row_h * i), (x1 - 18, top + row_h * i)],
+                      fill=(255, 255, 255, 30), width=1)
+        draw.text((x0 + 26, cy), label, font=label_font,
+                  fill=(195, 205, 240), anchor="lm")
+        draw.text((x1 - 26, cy), value, font=value_font,
+                  fill=(255, 255, 255), anchor="rm")
+
+
 def make_contact_sheet(video_path: Path, info: dict, display_title: str):
-    """30-frame contact sheet, 5 cols x 6 rows (design: thumbnail-30-preview)."""
+    """30-frame contact sheet, 5 cols x 6 rows, Full HD 1920 wide.
+
+    Header: Carter's approved Janfada banner (preview-13) with a dynamic
+    FILM INFO box; filename strip below it; no footer texts."""
     dur = max(1.0, info["duration"])
     cols, rows = 5, 6
     count = cols * rows
-    tw, th, gap, margin = 360, 202, 14, 28
-    header_h, footer_h = 158, 58
-    canvas_w = margin * 2 + cols * tw + (cols - 1) * gap
+    canvas_w = 1920
+    margin, gap = 30, 15
+    tw = (canvas_w - margin * 2 - (cols - 1) * gap) // cols   # 360
+    th = round(tw * 9 / 16)                                    # 202
+    banner = _header_banner(canvas_w)
+    banner_h = banner.height
+    title_h = 72
+    header_h = banner_h + title_h
+    footer_h = 30
     canvas_h = header_h + rows * th + (rows - 1) * gap + footer_h
 
     shots_dir = WORK / "shots"
@@ -1598,68 +1658,50 @@ def make_contact_sheet(video_path: Path, info: dict, display_title: str):
                       zip(times, shot_paths)))
 
     img = Image.new("RGB", (canvas_w, canvas_h), (11, 13, 22))
+    img.paste(banner, (0, 0))
     draw = ImageDraw.Draw(img, "RGBA")
-    for x in range(canvas_w):
-        draw.line([(x, 0), (x, 6)], fill=_lerp((124, 58, 237), (14, 165, 233), x / canvas_w))
-    draw.ellipse([canvas_w - 420, -260, canvas_w + 160, 190], fill=(124, 58, 237, 42))
-    draw.ellipse([-220, -200, 300, 170], fill=(14, 165, 233, 34))
 
-    title_font = load_font(43, black=True)
-    meta_font = load_font(23)
-    badge_font = load_font(22, bold=True)
-    small_font = load_font(21)
-    ts_font = load_font(20, bold=True)
-    num_font = load_font(18, bold=True)
+    # FILM INFO box over the banner's empty middle (preview-13 position,
+    # measured on the 1912-wide banner and scaled to this canvas)
+    sx = canvas_w / 1912
+    sy = banner_h / 260
+    _draw_film_info_box(draw, (904 * sx, 19 * sy, 1516 * sx, 241 * sy), info, dur)
 
-    # play badge + title (right, RTL header)
-    bx, by, bs = canvas_w - margin - 76, 34, 76
-    draw.rounded_rectangle([bx, by, bx + bs, by + bs], 22, fill=(124, 58, 237, 255))
-    draw.polygon([(bx + 30, by + 23), (bx + 30, by + 53), (bx + 56, by + 38)], fill=(255, 255, 255))
-    title = str(display_title or "فیلم")[:60]
-    draw.text((canvas_w - margin - 96, 38), shape_text(title), font=title_font,
-              fill=(255, 255, 255), anchor="ra")
+    # filename strip under the banner
+    draw.rectangle([0, banner_h, canvas_w, header_h], fill=(13, 12, 56, 255))
+    title_font = load_font(38, bold=True)
+    title = shape_text(str(display_title or "فیلم").strip())
+    max_w = canvas_w - margin * 2
+    while title and draw.textbbox((0, 0), title, font=title_font)[2] > max_w:
+        title = title[:-2].rstrip() + "…"
+        if len(title) <= 2:
+            break
+    draw.text((canvas_w / 2, banner_h + title_h / 2), title, font=title_font,
+              fill=(255, 255, 255), anchor="mm")
 
-    metas = [fmt_ts(dur), f"{info['width']}x{info['height']} • {quality_label(info['height'])}",
-             human_size(info["size"]), f"{info['vcodec']} / {info['acodec']}"]
-    widths = []
-    for m in metas:
-        b = draw.textbbox((0, 0), m, font=meta_font)
-        widths.append(b[2] - b[0] + 30)
-    x = canvas_w - margin - 96 - sum(widths) - 10 * (len(metas) - 1)
-    for m, wd in zip(metas, widths):
-        draw.rounded_rectangle([x, 96, x + wd, 136], 20,
-                               fill=(255, 255, 255, 22), outline=(255, 255, 255, 38), width=1)
-        draw.text((x + wd / 2, 116), m, font=meta_font, fill=(235, 240, 255), anchor="mm")
-        x += wd + 10
-
-
+    ts_font = load_font(21, bold=True)
+    num_font = load_font(19, bold=True)
     for i in range(count):
         r, c = divmod(i, cols)
         x = margin + c * (tw + gap)
         y = header_h + r * (th + gap)
         if shot_paths[i].exists() and shot_paths[i].stat().st_size > 0:
             with Image.open(shot_paths[i]) as fr:
-                frame = _rounded(fr.convert("RGB").resize((tw, th)), 16)
+                frame = _rounded(fr.convert("RGB").resize((tw, th), Image.LANCZOS), 16)
             img.paste(frame, (x, y), frame)
         else:
             draw.rounded_rectangle([x, y, x + tw, y + th], 16, fill=(30, 34, 48, 255))
         draw.rounded_rectangle([x, y, x + tw - 1, y + th - 1], 16,
                                outline=(255, 255, 255, 52), width=1)
-        draw.rounded_rectangle([x + tw - 52, y + 10, x + tw - 10, y + 40], 15, fill=(0, 0, 0, 138))
-        draw.text((x + tw - 31, y + 25), f"{i + 1:02d}", font=num_font,
+        draw.rounded_rectangle([x + tw - 54, y + 10, x + tw - 10, y + 42], 16, fill=(0, 0, 0, 138))
+        draw.text((x + tw - 32, y + 26), f"{i + 1:02d}", font=num_font,
                   fill=(255, 255, 255), anchor="mm")
-        draw.rounded_rectangle([x + 10, y + th - 42, x + 96, y + th - 10], 16, fill=(0, 0, 0, 150))
-        draw.text((x + 53, y + th - 26), fmt_ts(times[i]), font=ts_font,
+        draw.rounded_rectangle([x + 10, y + th - 44, x + 100, y + th - 10], 17, fill=(0, 0, 0, 150))
+        draw.text((x + 55, y + th - 27), fmt_ts(times[i]), font=ts_font,
                   fill=(255, 255, 255), anchor="mm")
-
-    fy = canvas_h - footer_h
-    draw.text((canvas_w - margin, fy + 16), shape_text("ساخته‌شده با ربات دانلودر"),
-              font=small_font, fill=(170, 180, 205), anchor="ra")
-    draw.text((margin, fy + 16), "tg-dl-bot", font=load_font(22, bold=True),
-              fill=(125, 211, 252), anchor="la")
 
     sheet_path = WORK / f"{video_path.stem}_sheet.jpg"
-    img.save(sheet_path, "JPEG", quality=92)
+    img.save(sheet_path, "JPEG", quality=96, subsampling=0, optimize=True)
 
     # default video thumb: a frame from ~10% into the film, 320x180, <200KB
     thumb_path = None
@@ -1667,7 +1709,8 @@ def make_contact_sheet(video_path: Path, info: dict, display_title: str):
         if cand.exists() and cand.stat().st_size > 0:
             thumb_path = WORK / "default_thumb.jpg"
             with Image.open(cand) as fr:
-                fr.convert("RGB").resize((320, 180)).save(thumb_path, "JPEG", quality=85)
+                fr.convert("RGB").resize((320, 180), Image.LANCZOS).save(
+                    thumb_path, "JPEG", quality=88, subsampling=0)
             break
     return sheet_path, thumb_path
 
