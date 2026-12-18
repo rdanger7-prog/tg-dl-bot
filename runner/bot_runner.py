@@ -235,12 +235,18 @@ def run_mprobe(url, cookies_text):
     best_audio = max(auds, key=lambda f: f.get("abr") or f.get("tbr") or 0) if auds else None
     best_audio_sz = est_size(best_audio, dur) if best_audio else 0
 
+    print(f"[sprobe] yt-dlp formats={len(fmts)} dur={dur}", flush=True)
     vids = {}
     for f in fmts:
-        if f.get("vcodec") in (None, "none"):
+        if f.get("vcodec") == "none":
             continue
         h = int(f.get("height") or 0)
         if not h:
+            m = re.search(r"(\d{3,4})p", str(f.get("format_note") or f.get("format") or ""))
+            h = int(m.group(1)) if m else 0
+        if not h:
+            print(f"[sprobe] discard format id={f.get('format_id')} proto={f.get('protocol')} "
+                  f"vcodec={f.get('vcodec')} height={f.get('height')}", flush=True)
             continue
         sc = (1 if f.get("ext") == "mp4" else 0, f.get("tbr") or 0)
         if h not in vids or sc > vids[h][0]:
@@ -374,9 +380,11 @@ def ytdlp_stream_options(url, cookies_text):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=45, errors="replace")
         if r.returncode != 0:
+            print(f"[sprobe] yt-dlp rc={r.returncode} err={(r.stderr or '')[-300:]}", flush=True)
             return "", 0, []
         info = json.loads(r.stdout)
-    except Exception:
+    except Exception as e:
+        print(f"[sprobe] yt-dlp probe exception: {e}", flush=True)
         return "", 0, []
     if info.get("entries"):
         info = next((e for e in info["entries"] if e), info)
@@ -385,12 +393,18 @@ def ytdlp_stream_options(url, cookies_text):
     auds = [f for f in fmts if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")]
     best_audio = max(auds, key=lambda f: f.get("abr") or f.get("tbr") or 0) if auds else None
     best_audio_sz = est_size(best_audio, dur) if best_audio else 0
+    print(f"[sprobe] yt-dlp formats={len(fmts)} dur={dur}", flush=True)
     vids = {}
     for f in fmts:
-        if f.get("vcodec") in (None, "none"):
+        if f.get("vcodec") == "none":
             continue
         h = int(f.get("height") or 0)
         if not h:
+            m = re.search(r"(\d{3,4})p", str(f.get("format_note") or f.get("format") or ""))
+            h = int(m.group(1)) if m else 0
+        if not h:
+            print(f"[sprobe] discard format id={f.get('format_id')} proto={f.get('protocol')} "
+                  f"vcodec={f.get('vcodec')} height={f.get('height')}", flush=True)
             continue
         sc = (1 if f.get("ext") == "mp4" else 0, f.get("tbr") or 0)
         if h not in vids or sc > vids[h][0]:
@@ -402,9 +416,9 @@ def ytdlp_stream_options(url, cookies_text):
         approx = not f.get("filesize")
         if f.get("acodec") in (None, "none") and best_audio:
             sz += best_audio_sz
-            fmt = f"{f['format_id']}+{best_audio['format_id']}/best"
+            fmt = f"{f.get('format_id')}+{best_audio.get('format_id')}/best"
         else:
-            fmt = f"{f['format_id']}/best"
+            fmt = f"{f.get('format_id')}/best"
         # Prefer the format's OWN direct stream URL: re-running yt-dlp on the
         # page URL at download time can fail in the extractor (e.g. xhamster
         # KeyError('videoModel')) even though probing worked.
@@ -417,7 +431,7 @@ def ytdlp_stream_options(url, cookies_text):
                 spec["audio_url"] = best_audio["url"]
         elif direct and ("dash" in proto or ".mpd" in direct):
             spec = {"type": "dash", "url": direct, "duration": dur, "headers": hdrs}
-        elif direct and proto in ("https", "http"):
+        elif direct and proto not in ("mhtml",):
             spec = {"type": "file", "url": direct, "duration": dur, "headers": hdrs}
             if f.get("acodec") in (None, "none") and best_audio and best_audio.get("url"):
                 spec = {"type": "mux", "url": direct, "audio_url": best_audio["url"],
@@ -425,6 +439,7 @@ def ytdlp_stream_options(url, cookies_text):
         else:
             spec = {"type": "ytdlp", "url": url, "format": fmt, "duration": dur}
         options.append(stream_option(f"{h}p", sz, approx, spec))
+        print(f"[sprobe] keep {h}p size={sz} type={spec['type']} proto={proto}", flush=True)
     return (info.get("title") or "")[:150], dur, options
 
 
@@ -754,24 +769,37 @@ def enrich_stream_candidates(cands, cookie):
 
 def run_sprobe(url, cookies_text):
     try:
-        title, dur, options = ytdlp_stream_options(url, cookies_text)
+        title, dur, options = "", 0, []
+        for attempt in (1, 2):
+            t2, d2, o2 = ytdlp_stream_options(url, cookies_text)
+            title, dur = title or t2, dur or d2
+            if o2:
+                options = o2
+                break
+            print(f"[sprobe] yt-dlp attempt {attempt}: 0 options", flush=True)
         big = [o for o in options if o["size"] > 20 * MiB]
+        print(f"[sprobe] yt-dlp options={len(options)} big={len(big)}", flush=True)
         if not big:
-            # yt-dlp found nothing big -> hidden browser sniff (Lagor approach)
-            try:
-                cands, page_title, cookie = sniff_stream(url)
-            except Exception as e:
-                if not options:
-                    hook("/hook/probe_done", {"error": f"مرورگر مخفی باز نشد: {str(e)[:200]}"})
-                    return
-                cands, page_title, cookie = [], "", ""
-            title = title or page_title
-            browser_opts = enrich_stream_candidates(cands, cookie)
-            seen = {(o["label"], o["size"]) for o in options}
-            options += [o for o in browser_opts if (o["label"], o["size"]) not in seen]
+            # No usable big option from yt-dlp for ANY reason -> browser sniff
+            # (Lagor method, proven on these sites), retry once if empty.
+            for attempt in (1, 2):
+                try:
+                    cands, page_title, cookie = sniff_stream(url)
+                except Exception as e:
+                    print(f"[sprobe] sniff attempt {attempt} exception: {e}", flush=True)
+                    cands, page_title, cookie = [], "", ""
+                print(f"[sprobe] sniff attempt {attempt}: candidates={len(cands)}", flush=True)
+                title = title or page_title
+                browser_opts = enrich_stream_candidates(cands, cookie)
+                print(f"[sprobe] sniff attempt {attempt}: enriched={len(browser_opts)}", flush=True)
+                seen = {(o["label"], o["size"]) for o in options}
+                options += [o for o in browser_opts if (o["label"], o["size"]) not in seen]
+                if options:
+                    break
             if not dur:
                 dur = max((o["spec"].get("duration") or 0 for o in options), default=0)
         options.sort(key=lambda o: -o["size"])
+        print(f"[sprobe] final options={len(options)}", flush=True)
         if not options:
             hook("/hook/probe_done", {"error": "هیچ استریم ویدیویی در این صفحه پیدا نشد. "
                                       "ممکن است سایت لاگین/DRM داشته باشد یا پخش‌کننده‌اش خاص باشد."})
@@ -782,7 +810,8 @@ def run_sprobe(url, cookies_text):
             "options": options[:20],
         })
     except Exception as e:
-        hook("/hook/probe_done", {"error": str(e)[:300]})
+        print(f"[sprobe] fatal: {e}", flush=True)
+        hook("/hook/probe_done", {"error": "خطا در بررسی لینک؛ دوباره تلاش کنید."})
 
 
 def _ffmpeg_stream(job, spec, out_dir):
