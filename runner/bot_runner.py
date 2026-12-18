@@ -2530,7 +2530,9 @@ def main():
             json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": "✅🎉 دانلود و آپلود با موفقیت انجام شد!"},
             timeout=15,
         )
-        hook("/hook/done", {"outputs": outputs} if outputs else {})
+        done_body = {"outputs": outputs, "chat_id": job["chat_id"], "kind": KIND} if outputs else {}
+        if not hook("/hook/done", done_body):
+            hook("/hook/done", done_body)  # one retry; worker dedupes by job id
     except Exception as e:
         msg = str(e)
         if msg.startswith("ERROR:") or "extractor" in msg.lower() or "yt-dlp" in msg.lower():

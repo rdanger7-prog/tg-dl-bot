@@ -1595,9 +1595,18 @@ export class BotDO {
       // Retried done-hook after the job was dropped: resume automation
       // from its dedupe record instead of duplicating archive posts.
       if (path === '/hook/done') {
-        const rec = this.loadAuto(id);
+        // Normal film path: /hook/link_done already dropped the job before
+        // /hook/done arrives, so create the automation record from the
+        // outputs payload itself (chat_id/kind sent by the runner).
+        let rec = this.loadAuto(id);
+        if (!rec && d.outputs && ['tr', 'st', 'dl'].includes(d.kind) &&
+            String(d.chat_id) === String(this.env.ADMIN_ID || '')) {
+          rec = { jobId: id, chatId: d.chat_id, kind: d.kind, archive: {}, links: null, created: Date.now() };
+        }
         if (rec && rec.status !== 'done' && rec.status !== 'running') {
           if (d.outputs) rec.outputs = d.outputs;
+          rec.status = 'pending';
+          this.saveAuto(rec);
           this.state.waitUntil(this.runAutomation(rec).catch((e) => console.error('automation', e)));
         }
       }
