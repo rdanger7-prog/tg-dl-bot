@@ -348,7 +348,7 @@ def download_with_ytdlp(job, cookies_text):
 # from bandwidth x duration). Worker hides everything <= 100 MB.
 STREAM_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-MEDIA_RE = re.compile(r"\.(m3u8|mpd|mp4|m4v|webm|mkv|mov)(\?|#|$)", re.I)
+MEDIA_RE = re.compile(r"\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|flv)(?:$|[?#&;/])", re.I)
 SEG_RE = re.compile(r"\.(ts|m4s|aac|mp3|vtt|srt|jpg|jpeg|png|gif|webp)(\?|#|$)|/seg[-_]?\d|chunk[-_]?\d", re.I)
 
 
@@ -372,7 +372,7 @@ def ytdlp_stream_options(url, cookies_text):
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings", "-J"] \
         + write_cookies_file(cookies_text) + ["--", url]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, errors="replace")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=45, errors="replace")
         if r.returncode != 0:
             return "", 0, []
         info = json.loads(r.stdout)
@@ -436,6 +436,8 @@ def sniff_stream(url):
     """Hidden-browser capture (Lagor approach, simplified). Returns (cands, title, cookie_header)."""
     from playwright.sync_api import sync_playwright
     found, order = {}, []
+    resp_map, frame_of = {}, {}
+    first_found, first_stream = [None], [None]
 
     def kind_of(u, ct=""):
         u, ct = u.lower(), ct.lower()
@@ -450,8 +452,13 @@ def sniff_stream(url):
             return
         if SEG_RE.search(u) or "mp2t" in ct or "iso.segment" in ct:
             return
-        found[u] = {"url": u, "headers": headers, "kind": kind_of(u, ct)}
+        k = kind_of(u, ct)
+        found[u] = {"url": u, "headers": headers, "kind": k}
         order.append(u)
+        if first_found[0] is None:
+            first_found[0] = time.time()
+        if k != "file" and first_stream[0] is None:
+            first_stream[0] = time.time()
 
     def hdrs(req):
         h = {}
@@ -486,15 +493,18 @@ def sniff_stream(url):
                 try:
                     if MEDIA_RE.search(req.url) or req.resource_type == "media":
                         add(req.url, hdrs(req))
+                        frame_of.setdefault(req.url, req.frame)
                 except Exception:
                     pass
 
             def on_response(resp):
                 try:
-                    ct = resp.headers.get("content-type", "").lower()
-                    if any(x in ct for x in ("mpegurl", "dash+xml", "video/", "application/octet-stream")) \
-                            and resp.url not in found and MEDIA_RE.search(resp.url):
+                    ct = resp.headers.get("content-type", "")
+                    if kind_of(resp.url, ct) == "hls" and (resp.url in found or MEDIA_RE.search(resp.url) or "mpegurl" in ct.lower()):
+                        resp_map[resp.url] = resp
+                    if any(x in ct.lower() for x in ("mpegurl", "dash+xml", "video/")) and resp.url not in found:
                         add(resp.url, hdrs(resp.request), ct)
+                        frame_of.setdefault(resp.url, resp.request.frame)
                 except Exception:
                     pass
 
@@ -504,28 +514,45 @@ def sniff_stream(url):
                 page.goto(url, wait_until="domcontentloaded", timeout=45000)
             except Exception:
                 pass
+            orig_host = urllib.parse.urlparse(url).netloc
             start, clicks = time.time(), 0
-            while time.time() - start < 28:
+            PLAY = [".vjs-big-play-button", ".jw-icon-display", ".jw-display-icon-container",
+                    ".plyr__control--overlaid", ".fp-play", ".mejs__overlay-button",
+                    "button[aria-label*='play' i]", "[class*='play-button']", "[class*='playButton']",
+                    "[class*='btn-play']", "[id*='play']", ".play", "video"]
+            while True:
                 el = time.time() - start
-                streams = [u for u in order if found[u]["kind"] != "file"]
-                if streams and el > 10:
+                if el > 30:
                     break
-                if order and el > 18:
+                if first_stream[0] and time.time() - first_stream[0] > 6 and el > 8:
+                    break
+                if first_found[0] and time.time() - first_found[0] > 15 and el > 14:
                     break
                 if clicks < 3 and el > 2 + clicks * 5:
                     clicks += 1
                     for fr in list(page.frames):
                         try:
-                            fr.evaluate("""() => {
-                              document.querySelectorAll('video').forEach(v => { v.muted = true; v.play().catch(()=>{}); });
-                              const sels = ['.vjs-big-play-button','.jw-icon-display','.plyr__control--overlaid',
-                                            '[class*=play]','button[aria-label*=Play]','button[aria-label*=play]'];
-                              for (const s of sels) { const el = document.querySelector(s);
-                                if (el) { try { el.click(); } catch(e){} } }
-                            }""")
+                            fr.evaluate("() => document.querySelectorAll('video,audio').forEach(v=>{try{v.muted=true;const p=v.play();if(p&&p.catch)p.catch(()=>{});}catch(e){}})")
                         except Exception:
                             pass
-                page.wait_for_timeout(500)
+                        if not first_stream[0]:
+                            for sel in PLAY:
+                                try:
+                                    h = fr.query_selector(sel)
+                                    if h and h.is_visible():
+                                        h.click(timeout=1500, force=True)
+                                        break
+                                except Exception:
+                                    pass
+                    try:
+                        if not first_stream[0] and urllib.parse.urlparse(page.url).netloc != orig_host:
+                            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                    except Exception:
+                        pass
+                try:
+                    page.wait_for_timeout(500)
+                except Exception:
+                    break
             for fr in list(page.frames):
                 try:
                     for src in fr.evaluate(
@@ -538,6 +565,32 @@ def sniff_stream(url):
                 title = page.title() or ""
             except Exception:
                 pass
+            bodies = {}
+            for u, r in list(resp_map.items())[:40]:
+                try:
+                    if r.ok:
+                        t = r.text()
+                        if "#EXTM3U" in t:
+                            bodies[u] = t
+                except Exception:
+                    pass
+            for mu, mt in list(bodies.items()):
+                if "#EXT-X-STREAM-INF" not in mt:
+                    continue
+                missing = [v["url"] for v in parse_hls_master(mt, mu) if v["url"] not in bodies][:12]
+                if not missing:
+                    continue
+                fr = frame_of.get(mu) or page.main_frame
+                try:
+                    texts = fr.evaluate("async (urls) => Promise.all(urls.map(async (u) => { try { const r = await fetch(u, {cache:'no-store'}); return r.ok ? await r.text() : ''; } catch(e) { return ''; } }))", missing) or []
+                except Exception:
+                    texts = []
+                for vu, t in zip(missing, texts):
+                    if t and "#EXTM3U" in t:
+                        bodies[vu] = t
+            for u in order:
+                found[u]["body"] = bodies.get(u, "")
+                found[u]["bodies"] = bodies
             try:
                 cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in ctx.cookies())[:3000]
             except Exception:
@@ -582,27 +635,44 @@ def ffprobe_stream(url, headers):
 
 def enrich_stream_candidates(cands, cookie):
     options, seen = [], set()
+    child_urls = set()
+    for c in cands:
+        if c.get("body") and "#EXT-X-STREAM-INF" in c["body"]:
+            child_urls |= {v["url"] for v in parse_hls_master(c["body"], c["url"])}
+    cands = [c for c in cands if c["url"] not in child_urls] or cands
     for c in cands:
         headers = req_headers(c.get("headers"), cookie)
         spec_base = {"headers": headers}
         try:
             if c["kind"] == "hls":
-                r = requests.get(c["url"], headers=headers, timeout=20)
-                if not r.ok or "#EXTM3U" not in r.text:
+                # Prefer playlist text captured by the browser itself (Lagor):
+                # re-fetching tokenized m3u8 URLs with plain requests often 403s.
+                txt = c.get("body") or ""
+                base = c["url"]
+                if not txt:
+                    r = requests.get(c["url"], headers=headers, timeout=15)
+                    if not r.ok:
+                        continue
+                    txt, base = r.text, r.url
+                if "#EXTM3U" not in txt:
                     continue
-                if "method=sample-aes" in r.text.lower():
+                if "method=sample-aes" in txt.lower():
                     continue  # DRM
-                variants = parse_hls_master(r.text, r.url)
+                variants = parse_hls_master(txt, base)
                 if variants:
                     # duration from the best variant playlist
                     best = max(variants, key=lambda v: (v["height"], v["bandwidth"]))
                     dur = 0
-                    try:
-                        rv = requests.get(best["url"], headers=headers, timeout=20)
-                        if rv.ok:
-                            dur = hls_duration(rv.text)
-                    except Exception:
-                        pass
+                    vt = (c.get("bodies") or {}).get(best["url"], "")
+                    if vt:
+                        dur = hls_duration(vt)
+                    else:
+                        try:
+                            rv = requests.get(best["url"], headers=headers, timeout=15)
+                            if rv.ok:
+                                dur = hls_duration(rv.text)
+                        except Exception:
+                            pass
                     for v in sorted(variants, key=lambda x: -x["height"])[:10]:
                         rate = v["avg"] or v["bandwidth"]
                         size = int(rate / 8 * dur) if rate and dur else 0
@@ -614,7 +684,7 @@ def enrich_stream_candidates(cands, cookie):
                         options.append(stream_option(label, size, True,
                             {"type": "hls", "url": v["url"], "duration": dur, **spec_base}))
                 else:
-                    dur = hls_duration(r.text)
+                    dur = hls_duration(txt)
                     probe = ffprobe_stream(c["url"], headers)
                     size = int(probe["bitrate"] / 8 * (dur or probe["duration"])) if probe.get("bitrate") else 0
                     label = f"{probe['height']}p" if probe.get("height") else "HLS"
