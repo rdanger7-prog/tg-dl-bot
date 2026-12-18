@@ -42,9 +42,17 @@ jobs:
           pip_pkgs="pyrofork tgcrypto pillow arabic-reshaper python-bidi requests"
           case "$KIND" in
             yt|tw|mprobe) pip_pkgs="$pip_pkgs yt-dlp[default]" ;;
+            sprobe|st) pip_pkgs="$pip_pkgs yt-dlp[default] playwright" ;;
             tolink) pip_pkgs="$pip_pkgs telethon" ;;
           esac
           python3 -m pip install -q $pip_pkgs
+          # Stream analysis needs a hidden browser; Chrome is preinstalled on
+          # GitHub runners, only fetch Playwright Chromium when it is missing.
+          if [ "$KIND" = "sprobe" ] || [ "$KIND" = "st" ]; then
+            if ! command -v google-chrome >/dev/null && ! command -v google-chrome-stable >/dev/null; then
+              python3 -m playwright install --with-deps chromium
+            fi
+          fi
           wait $APT_PID
 
       - name: Run downloader
