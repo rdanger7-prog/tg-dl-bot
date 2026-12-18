@@ -2048,9 +2048,10 @@ def watermark_spots(video_path: Path, info: dict, opts: dict):
 
 
 def make_download_link(job, fpath: Path, store_chat, link_hours):
-    """Chunk-upload the finished film to the store channel and send a direct link."""
+    """Chunk-upload the finished film to the store channel and send a direct link.
+    Returns {"direct_url", "direct_msg_id"} for Janfada automation, else None."""
     if not store_chat:
-        return
+        return None
     size = fpath.stat().st_size
     n = max(1, math.ceil(size / CHUNK))
     out = [None] * n
@@ -2079,19 +2080,25 @@ def make_download_link(job, fpath: Path, store_chat, link_hours):
     mfid = mres["document"]["file_id"]
     mpath = bot_call("getFile", {"file_id": mfid})["file_path"]
     link = f"{BASE}/dl/{exp}/{dl_sig(mfid, exp)}/{mfid}/{b64url(mpath)}/{urllib.parse.quote(fpath.name)}"
-    requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        json={"chat_id": job["chat_id"], "parse_mode": "HTML",
-              "link_preview_options": {"is_disabled": True},
-              "text": (f"🔗 <b>لینک دانلود مستقیم فیلم آماده شد!</b>\n\n"
-                       f"📄 <code>{html.escape(fpath.name)}</code>\n"
-                       f"📦 حجم: <code>{human_size(size)}</code>\n"
-                       f"{exp_line}\n"
-                       f"<code>{link}</code>"),
-              "reply_markup": {"inline_keyboard": [[{"text": "⬇️ دانلود مستقیم", "url": link}]]}},
-        timeout=15)
+    direct_msg_id = None
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={"chat_id": job["chat_id"], "parse_mode": "HTML",
+                  "link_preview_options": {"is_disabled": True},
+                  "text": (f"🔗 <b>لینک دانلود مستقیم فیلم آماده شد!</b>\n\n"
+                           f"📄 <code>{html.escape(fpath.name)}</code>\n"
+                           f"📦 حجم: <code>{human_size(size)}</code>\n"
+                           f"{exp_line}\n"
+                           f"<code>{link}</code>"),
+                  "reply_markup": {"inline_keyboard": [[{"text": "⬇️ دانلود مستقیم", "url": link}]]}},
+            timeout=15)
+        direct_msg_id = (resp.json().get("result") or {}).get("message_id")
+    except Exception:
+        pass
     hook("/hook/link_done", {"chat": store_chat,
                              "ids": [c[1] for c in out] + [mres["message_id"]], "exp": exp})
+    return {"direct_url": link, "direct_msg_id": direct_msg_id}
 
 
 # ---------------- Auto Persian Hardsub (free Workers AI only) ----------------
@@ -2292,6 +2299,7 @@ async def upload_media(job, files, store_chat="", link_hours=24):
     opts = job.get("opts") or {}
     videos = [f for f in files if f.suffix.lower() in VIDEO_EXT]
     main_file = max(videos, key=lambda f: f.stat().st_size) if videos else (files[0] if files else None)
+    outputs = None  # Janfada automation: message ids of the 4 outputs
     try:
         for fpath in files:
             single = fpath == main_file
@@ -2391,8 +2399,9 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                 info["size"] = fpath.stat().st_size
                 cap_name = html.escape(display_name)
 
+                sheet_msg = None
                 if sheet_path and sheet_path.exists():
-                    await app.send_photo(
+                    sheet_msg = await app.send_photo(
                         chat_id=job["chat_id"],
                         photo=str(sheet_path),
                         caption=(f"🖼️ <b>{cap_name}</b>\n"
@@ -2400,10 +2409,11 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                                  f"📦 {human_size(info['size'])}"),
                     )
 
+                teaser_msg = None
                 if teaser_path and teaser_path.exists():
                     try:
                         tinfo = probe_video(teaser_path)
-                        await app.send_video(
+                        teaser_msg = await app.send_video(
                             chat_id=job["chat_id"],
                             video=str(teaser_path),
                             caption=f"🎞️ <b>تیزر {cap_name}</b>",
@@ -2447,14 +2457,23 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                             send_kwargs["video_cover"] = str(cover_path)
                     except (TypeError, ValueError):
                         pass
-                await app.send_video(**send_kwargs)
+                video_msg = await app.send_video(**send_kwargs)
 
                 if single:
+                    direct_info = None
                     try:
                         send_stage(job, "🔗 <b>در حال ساخت لینک دانلود مستقیم...</b>")
-                        make_download_link(job, fpath, store_chat, link_hours)
+                        direct_info = make_download_link(job, fpath, store_chat, link_hours)
                     except Exception:
                         notify(job, "⚠️ ساخت لینک دانلود مستقیم ناموفق بود.")
+                    outputs = {
+                        "screenshot_msg_id": getattr(sheet_msg, "id", None),
+                        "teaser_msg_id": getattr(teaser_msg, "id", None),
+                        "video_msg_id": getattr(video_msg, "id", None),
+                        "direct_url": (direct_info or {}).get("direct_url"),
+                        "direct_msg_id": (direct_info or {}).get("direct_msg_id"),
+                        "title": display_name,
+                    }
 
                 if srt_path and Path(srt_path).exists():
                     try:
@@ -2474,6 +2493,7 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                                         caption=html.escape(fpath.name), reply_markup=rename_kb)
     finally:
         await app.stop()
+    return outputs
 
 def main():
     res = hook("/hook/start", {"run_id": RUN_ID})
@@ -2504,13 +2524,13 @@ def main():
 
         if not files:
             raise RuntimeError("هیچ فایلی دانلود نشد.")
-        asyncio.run(upload_media(job, files, res.get("store", ""), res.get("link_hours", 24)))
+        outputs = asyncio.run(upload_media(job, files, res.get("store", ""), res.get("link_hours", 24)))
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
             json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": "✅🎉 دانلود و آپلود با موفقیت انجام شد!"},
             timeout=15,
         )
-        hook("/hook/done", {})
+        hook("/hook/done", {"outputs": outputs} if outputs else {})
     except Exception as e:
         msg = str(e)
         if msg.startswith("ERROR:") or "extractor" in msg.lower() or "yt-dlp" in msg.lower():

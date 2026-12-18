@@ -15,3 +15,15 @@ new_sqlite_classes = ["BotDO"]
 # Workers AI (free daily allocation only; auto Persian subtitles)
 [ai]
 binding = "AI"
+
+[vars]
+ARCHIVE_CHAT = "-1005612062492"
+
+# Janfada automation Phase 1: worker-to-worker calls (shared AUTO_KEY secret)
+[[services]]
+binding = "MAIN_BOT"
+service = "janfadaxxx"
+
+[[services]]
+binding = "POST_BOT"
+service = "janfada-post-bot"

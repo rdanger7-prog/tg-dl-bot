@@ -7,6 +7,9 @@
 //   GH_REPO     username/repo-name (Text)
 //   RUNNER_KEY  Secret key shared with GitHub Actions (Secret)
 //   STORE_CHAT  Private storage channel ID (-100...) for File -> Link (Text)
+//   ARCHIVE_CHAT Janfada archive channel ID (-100...) for automation (Text)
+//   AUTO_KEY    Shared secret for Janfada automation internal endpoints (Secret)
+//   MAIN_BOT / POST_BOT  Service bindings to janfadaxxx / janfada-post-bot
 //   AI          Workers AI binding (free tier only; auto Persian subtitles)
 
 const GH_API = 'https://api.github.com';
@@ -163,6 +166,19 @@ export class BotDO {
         await this.cancelJob(j);
         await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'لغو شد ✅' });
         await tg(this.env, 'editMessageText', { chat_id: j.chat_id, message_id: j.msg_id, text: '❌ عملیات لغو شد.' });
+        return;
+      }
+
+      if (data.startsWith('auto_retry:')) {
+        if (!this.isAdmin(uid)) {
+          return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '⛔ دسترسی ندارید.', show_alert: true });
+        }
+        const rec = this.loadAuto(data.split(':')[1]);
+        if (!rec) return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'رکورد اتوماسیون پیدا نشد.', show_alert: true });
+        if (rec.status === 'done') return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'قبلاً کامل شده ✅' });
+        if (rec.status === 'running') return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'در حال انجامه ⏳' });
+        await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'دوباره شروع شد 🔁' });
+        this.state.waitUntil(this.runAutomation(rec).catch((e) => console.error('automation', e)));
         return;
       }
 
@@ -1338,6 +1354,13 @@ export class BotDO {
       if (now - p.created > 3600 * 1000) this.dropProbe(p.id);
     }
 
+    // Clean old automation records (> 30 days)
+    for (const k of Object.keys(this.kv)) {
+      if (!k.startsWith('auto:')) continue;
+      const rec = this.getJSON(k, null);
+      if (rec && now - (rec.updated || rec.created || 0) > 30 * 24 * 3600 * 1000) this.delKV(k);
+    }
+
     // Clean expired per-link options panels
     this.cleanupPending();
 
@@ -1352,6 +1375,164 @@ export class BotDO {
       if (l.exp < NEVER_SEC * 1000) next = Math.min(next, Math.max(now + 10000, l.exp + 2000));
     }
     if (next !== Infinity) await this.state.storage.setAlarm(next);
+  }
+
+
+  // ==================== Janfada Automation (Phase 1) ====================
+  // After a film job delivers screenshot/teaser/video/direct-link to Carter,
+  // copy the 4 outputs (in order, captions removed) into the archive channel,
+  // ask the main bot (@Janfadaxxxbot) to create its 3 normal links +
+  // direct-only link, then hand those links to the post-maker as a prefilled
+  // draft. Carter's own delivery is untouched; any failure here only sends
+  // him a diagnostic with a retry button (manual fallback always possible).
+  autoKey(jobId) { return 'auto:' + jobId; }
+  loadAuto(jobId) { return this.getJSON(this.autoKey(jobId), null); }
+  saveAuto(rec) { rec.updated = Date.now(); this.setJSON(this.autoKey(rec.jobId), rec); }
+
+  async internalCall(binding, fallbackUrl, path, body) {
+    const init = {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-auto-key': this.env.AUTO_KEY || '' },
+      body: JSON.stringify(body),
+    };
+    const r = binding && typeof binding.fetch === 'function'
+      ? await binding.fetch('https://internal' + path, init)
+      : await fetch(fallbackUrl.replace(/\/$/, '') + path, init);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) {
+      throw new Error(`${path} HTTP ${r.status}${j.error ? ' (' + j.error + ')' : ''}`);
+    }
+    return j;
+  }
+
+  async runAutomation(rec) {
+    const archiveChat = Number(this.env.ARCHIVE_CHAT || -1005612062492);
+    const o = rec.outputs || {};
+    try {
+      if (rec.status === 'done') return rec;
+      rec.status = 'running'; rec.error = ''; this.saveAuto(rec);
+      const missing = [];
+      if (!o.screenshot_msg_id) missing.push('اسکرین‌شات');
+      if (!o.teaser_msg_id) missing.push('تیزر');
+      if (!o.video_msg_id) missing.push('ویدیو');
+      if (!o.direct_msg_id || !/^https:\/\//.test(o.direct_url || '')) missing.push('لینک مستقیم');
+      if (missing.length) throw new Error('خروجی ناقص است: ' + missing.join('، '));
+      if (!this.env.AUTO_KEY) throw new Error('AUTO_KEY روی ورکر دانلودر تنظیم نشده است.');
+
+      rec.archive = rec.archive || {};
+      const steps = [
+        ['screenshot', o.screenshot_msg_id, true],
+        ['teaser', o.teaser_msg_id, true],
+        ['video', o.video_msg_id, true],
+        ['direct', o.direct_msg_id, false],
+      ];
+      if (steps.some(([k]) => !rec.archive[k])) {
+        // Preflight: this bot must be admin (post permission) in archive.
+        let me = this.getJSON('bot_me', null);
+        if (!me) {
+          const r = await tg(this.env, 'getMe', {});
+          if (!r.ok) throw new Error('getMe ناموفق بود: ' + (r.description || ''));
+          me = { id: r.result.id, username: r.result.username };
+          this.setJSON('bot_me', me);
+        }
+        const cm = await tg(this.env, 'getChatMember', { chat_id: archiveChat, user_id: me.id });
+        const st = cm.ok && cm.result ? cm.result.status : '';
+        if (!cm.ok || (st !== 'administrator' && st !== 'creator') ||
+            (cm.result && cm.result.can_post_messages === false)) {
+          throw new Error(`ربات دانلودر (@${me.username}) ادمین کانال آرشیو نیست یا اجازه ارسال پست ندارد. ` +
+            `آن را به کانال آرشیو (${archiveChat}) اضافه و ادمین کنید، بعد دکمه تلاش دوباره را بزنید.`);
+        }
+        for (const [k, msgId, isMedia] of steps) {
+          if (rec.archive[k]) continue;
+          const payload = { chat_id: archiveChat, from_chat_id: rec.chatId, message_id: msgId };
+          if (isMedia) payload.caption = '';
+          const r = await tg(this.env, 'copyMessage', payload);
+          if (!r.ok || !r.result) {
+            throw new Error(`کپی ${k} به آرشیو ناموفق بود: ${r.description || 'خطای تلگرام'}`);
+          }
+          rec.archive[k] = r.result.message_id;
+          this.saveAuto(rec);
+          if (isMedia && r.result.caption) {
+            await tg(this.env, 'editMessageCaption', {
+              chat_id: archiveChat, message_id: r.result.message_id, caption: '',
+            }).catch(() => {});
+          }
+        }
+      }
+
+      if (!rec.links) {
+        const res = await this.internalCall(
+          this.env.MAIN_BOT,
+          this.env.MAIN_BOT_URL || 'https://janfadaxxx.r-danger7.workers.dev',
+          '/internal/links',
+          {
+            job_id: rec.jobId,
+            archive_chat_id: archiveChat,
+            archive_ids: {
+              screenshot: rec.archive.screenshot,
+              teaser: rec.archive.teaser,
+              video: rec.archive.video,
+            },
+            direct_url: o.direct_url,
+            title: o.title || '',
+          });
+        rec.links = res.links;
+        this.saveAuto(rec);
+      }
+
+      await this.internalCall(
+        this.env.POST_BOT,
+        this.env.POST_BOT_URL || 'https://janfada-post-bot.r-danger7.workers.dev',
+        '/internal/draft',
+        { job_id: rec.jobId, links: rec.links, title: o.title || '' });
+
+      rec.status = 'done'; this.saveAuto(rec);
+      await tg(this.env, 'sendMessage', {
+        chat_id: rec.chatId, parse_mode: 'HTML',
+        text: '🤖✅ <b>اتوماسیون جانفدا کامل شد</b>\n' +
+          'هر ۴ خروجی به ترتیب توی کانال آرشیو ثبت شد، لینک‌ها با ربات اصلی ساخته شد و پیش‌نویس پست توی ربات پست‌ساز آماده‌ست؛ فقط کاور و اطلاعات فیلم مونده 😈',
+      }).catch(() => {});
+      return rec;
+    } catch (e) {
+      rec.status = 'error';
+      rec.error = String(e && e.message ? e.message : e).slice(0, 500);
+      this.saveAuto(rec);
+      const a = rec.archive || {};
+      const lines = [
+        '🤖⚠️ <b>اتوماسیون جانفدا کامل نشد</b> (فیلم و خروجی‌ها سر جاشونن؛ دستی هم می‌تونی ادامه بدی)',
+        `🔍 خطا: <code>${escHtml(rec.error)}</code>`,
+      ];
+      if (a.screenshot || a.teaser || a.video || a.direct) {
+        lines.push(`🗄 پست‌های آرشیو: اسکرین‌شات <code>${a.screenshot || '—'}</code>، تیزر <code>${a.teaser || '—'}</code>، ویدیو <code>${a.video || '—'}</code>، لینک مستقیم <code>${a.direct || '—'}</code>`);
+      }
+      if (rec.links) {
+        lines.push('🔗 لینک‌های ساخته‌شده:');
+        for (const [k, v] of Object.entries(rec.links)) lines.push(`• ${k}: <code>${escHtml(v)}</code>`);
+      }
+      await tg(this.env, 'sendMessage', {
+        chat_id: rec.chatId, parse_mode: 'HTML', text: lines.join('\n'),
+        reply_markup: { inline_keyboard: [[
+          { text: '🔁 تلاش دوباره اتوماسیون', callback_data: 'auto_retry:' + rec.jobId, style: 'primary' },
+        ]] },
+      }).catch(() => {});
+      return rec;
+    }
+  }
+
+  maybeStartAutomation(job, outputs) {
+    if (!job || !outputs) return false;
+    if (!['tr', 'st', 'dl'].includes(job.kind)) return false;
+    if (String(job.chat_id) !== String(this.env.ADMIN_ID || '')) return false;
+    let rec = this.loadAuto(job.id);
+    if (rec && (rec.status === 'done' || rec.status === 'running')) return true;
+    if (!rec) {
+      rec = { jobId: job.id, chatId: job.chat_id, kind: job.kind, archive: {}, links: null, created: Date.now() };
+    }
+    rec.outputs = outputs;
+    rec.status = 'pending';
+    this.saveAuto(rec);
+    this.state.waitUntil(this.runAutomation(rec).catch((e) => console.error('automation', e)));
+    return true;
   }
 
   // ==================== Runner Hooks ====================
@@ -1410,7 +1591,18 @@ export class BotDO {
     }
 
     const j = this.jobs.get(id);
-    if (!j) return json({ stop: true });
+    if (!j) {
+      // Retried done-hook after the job was dropped: resume automation
+      // from its dedupe record instead of duplicating archive posts.
+      if (path === '/hook/done') {
+        const rec = this.loadAuto(id);
+        if (rec && rec.status !== 'done' && rec.status !== 'running') {
+          if (d.outputs) rec.outputs = d.outputs;
+          this.state.waitUntil(this.runAutomation(rec).catch((e) => console.error('automation', e)));
+        }
+      }
+      return json({ stop: true });
+    }
 
     if (path === '/hook/start') {
       j.status = 'downloading';
@@ -1440,8 +1632,13 @@ export class BotDO {
       return json({ ok: true });
     }
     if (path === '/hook/done' || path === '/hook/fail') {
+      const jobCopy = { ...j };
       this.dropJob(j.id);
       await this.tick();
+      if (path === '/hook/done') {
+        try { this.maybeStartAutomation(jobCopy, d.outputs); }
+        catch (e) { console.error('automation start', e); }
+      }
       return json({ ok: true });
     }
     return json({ ok: true });
