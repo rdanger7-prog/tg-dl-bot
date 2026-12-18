@@ -17,6 +17,7 @@ const LINK_MAX = 2000 * 1024 * 1024;
 const SUBREQUEST_BUDGET = 46;
 const NEVER_SEC = 4102444800; // 2100-01-01 (0 hours = never delete)
 const OPT_TTL = 2 * 3600 * 1000; // pending per-link options panel lifetime
+const STREAM_MIN_BYTES = 100 * 1024 * 1024; // stream: hide videos <= 100 MB (junk/previews)
 const AI_DAILY_NEURON_CAP = 9500; // stay inside the 10,000/day free allocation
 const WHISPER_NEURONS_PER_MIN = 46.63;
 const M2M100_NEURONS_PER_M_TOKENS = 31050;
@@ -99,6 +100,7 @@ export class BotDO {
       await tg(this.env, 'setMyCommands', {
         commands: [
           { command: 'start', description: '🚀 شروع' },
+          { command: 'stream', description: '📡 دانلود استریم' },
           { command: 'admin', description: '⚙️ پنل مدیریت' },
         ],
       });
@@ -161,6 +163,35 @@ export class BotDO {
         await this.cancelJob(j);
         await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'لغو شد ✅' });
         await tg(this.env, 'editMessageText', { chat_id: j.chat_id, message_id: j.msg_id, text: '❌ عملیات لغو شد.' });
+        return;
+      }
+
+      if (data.startsWith('stdl:')) {
+        const [, pid, optIdx] = data.split(':');
+        const p = this.probes.get(pid);
+        if (!p) return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '⏳ منقضی شده، لینک را دوباره بفرستید.', show_alert: true });
+        if (optIdx === 'cancel') {
+          this.dropProbe(pid);
+          await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'لغو شد' });
+          await tg(this.env, 'editMessageText', { chat_id: chatId, message_id: msgId, text: '❌ دانلود لغو شد.' });
+          return;
+        }
+        if (optIdx === 'all') { // show the <=100MB ones too, on request
+          await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '📋 نمایش همه کیفیت‌ها' });
+          await this.sendStreamOptions(p, true);
+          return;
+        }
+        const opt = (p.options || [])[Number(optIdx)];
+        if (!opt) return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'گزینه نامعتبر است.' });
+        this.dropProbe(pid);
+        await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: `📡 کیفیت انتخاب شد: ${opt.label}` });
+        await tg(this.env, 'editMessageText', { chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+          text: `📡 <b>کیفیت انتخاب شد:</b> ${escHtml(opt.label)} — ${escHtml(opt.size_txt || '')}\n👇 حالا گزینه‌های دانلود را تنظیم کنید:` });
+        await this.createOptPanel({
+          uid, chat_id: chatId, kind: 'st', url: p.url,
+          title: p.title || '🎬 فیلم استریم', custom_name: p.custom_name || '',
+          stream: { ...opt.spec, label: opt.label, size_txt: opt.size_txt || '' },
+        });
         return;
       }
 
@@ -262,12 +293,28 @@ export class BotDO {
           '• خروجی: <b>تامبنیل ۳۰تایی + تیزر ۳۰ ثانیه‌ای + ویدیو</b>\n\n' +
           '🎬 <b>یوتیوب و ایکس (توییتر):</b>\n' +
           '• لینک ویدیو را بفرستید، گزینه‌ها را تنظیم کنید و بعد کیفیت را با <b>حجم دقیق</b> انتخاب کنید.\n\n' +
+          '📡 <b>استریم:</b>\n' +
+          '• لینک صفحه‌ای که دکمه دانلود ندارد و فقط پخش می‌کند را با <code>/stream لینک</code> بفرستید؛ کیفیت‌ها با حجم (فقط بالای ۱۰۰ مگابایت) نمایش داده می‌شوند.\n\n' +
           '🧲 <b>تورنت:</b>\n' +
           '• لینک مگنت (<code>magnet:?...</code>) یا فایل <code>.torrent</code> بفرستید.\n\n' +
           '🔗 <b>تبدیل فایل به لینک مستقیم:</b>\n' +
           `• هر فایلی (تا ۲ گیگابایت) بفرستید تا لینک مستقیم (${expStr}) بگیرید.\n\n` +
           (this.isAdmin(uid) ? '⚙️ پنل مدیریت: /admin' : ''),
       });
+      return;
+    }
+
+    if (text === '/stream' || text.startsWith('/stream ') || text === '/st' || text.startsWith('/st ')) {
+      const arg = text.replace(/^\/(stream|st)\s*/i, '').trim();
+      const [rawS, ...nameS] = arg.split('|');
+      const sUrl = (rawS || '').trim();
+      if (!/^https?:\/\/\S+$/i.test(sUrl)) {
+        this.setJSON(`wait:${uid}`, { action: 'stream_url' });
+        await tg(this.env, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML',
+          text: '📡 <b>لینک صفحه استریم را بفرستید</b>\nصفحه‌ای که دکمه دانلود ندارد و فقط فیلم را پخش می‌کند.\n<i>برای لغو /cancel بزنید.</i>' });
+        return;
+      }
+      await this.startStreamProbe(uid, chatId, sUrl, nameS.join('|').trim());
       return;
     }
 
@@ -341,7 +388,13 @@ export class BotDO {
       return;
     }
 
-    // 5. Handle Direct HTTP(S) link
+    // 5. Direct stream playlist link (.m3u8 / .mpd) -> stream analysis
+    if (/^https?:\/\/\S+$/i.test(cleanUrl) && /\.(m3u8|mpd)(\?|#|$)/i.test(cleanUrl)) {
+      await this.startStreamProbe(uid, chatId, cleanUrl, customName);
+      return;
+    }
+
+    // 6. Handle Direct HTTP(S) link
     if (/^https?:\/\/\S+$/i.test(cleanUrl)) {
       let title = customName || 'Direct Download';
       if (!customName) {
@@ -363,6 +416,18 @@ export class BotDO {
   // ==================== Interactive Wait Inputs ====================
   async handleWaitInput(uid, chatId, msg, wait) {
     const text = (msg.text || '').trim();
+
+    if (wait.action === 'stream_url') {
+      const [rawS, ...nameS] = text.split('|');
+      const sUrl = (rawS || '').trim();
+      if (!/^https?:\/\/\S+$/i.test(sUrl)) {
+        await tg(this.env, 'sendMessage', { chat_id: chatId, text: '📡 لینک معتبر بفرستید (با http شروع شود) یا /cancel بزنید.' });
+        return true;
+      }
+      this.setKV(`wait:${uid}`, '');
+      await this.startStreamProbe(uid, chatId, sUrl, nameS.join('|').trim());
+      return true;
+    }
 
     if (wait.action === 'opt_name') {
       const pending = this.getPending(wait.pid);
@@ -519,11 +584,13 @@ export class BotDO {
   }
 
   optPanelText(p) {
-    const kindLabel = { dl: '🌐 لینک مستقیم', tr: '🧲 تورنت', yt: '🎬 یوتیوب', tw: '🎬 ایکس (توییتر)' }[p.kind] || '🎬 فیلم';
+    const kindLabel = { dl: '🌐 لینک مستقیم', tr: '🧲 تورنت', yt: '🎬 یوتیوب', tw: '🎬 ایکس (توییتر)', st: '📡 استریم' }[p.kind] || '🎬 فیلم';
     return (
       `🎛️ <b>گزینه‌های دانلود</b> — ${kindLabel}\n` +
       `━━━━━━━━━━━━━━━━━━\n` +
-      `🎬 <b>${escHtml(p.title || 'فیلم')}</b>\n\n` +
+      `🎬 <b>${escHtml(p.title || 'فیلم')}</b>\n` +
+      (p.kind === 'st' && p.stream ? `📡 <b>کیفیت انتخابی:</b> ${escHtml(p.stream.label || '')} — ${escHtml(p.stream.size_txt || '')}\n` : '') +
+      `\n` +
       `✏️ <b>اسم فیلم:</b> ${p.custom_name ? `<code>${escHtml(p.custom_name)}</code>` : '<i>پیش‌فرض</i>'}\n` +
       `🖼️ <b>کاور فیلم:</b> ${p.cover_mode === 'auto' ? '😈 جانفدا (اتومات)' : p.cover_file_id ? '✅ دستی تنظیم شده' : '<i>خودکار از فیلم</i>'}\n` +
       `🎙️ <b>زیرنویس فارسی خودکار:</b> ${p.subtitle ? '🟢 روشن' : '🔴 خاموش'}\n` +
@@ -569,6 +636,9 @@ export class BotDO {
         { text: '⚙️ تنظیمات واترمارک', callback_data: `opt:${p.id}:wmset`, style: 'primary' },
       ],
     ];
+    if (p.kind === 'dl') {
+      rows.push([{ text: '📡 این لینک صفحه استریم است (آنالیز کن)', callback_data: `opt:${p.id}:stream`, style: 'primary' }]);
+    }
     if (p.cover_file_id || p.cover_mode === 'auto') {
       rows.push([{ text: '🗑️ حذف کاور', callback_data: `opt:${p.id}:coverdel`, style: 'danger' }]);
     }
@@ -576,13 +646,13 @@ export class BotDO {
     return { inline_keyboard: rows };
   }
 
-  async createOptPanel({ uid, chat_id, kind, url = '', torrent_file_id = '', title = '', custom_name = '' }) {
+  async createOptPanel({ uid, chat_id, kind, url = '', torrent_file_id = '', title = '', custom_name = '', stream = null }) {
     this.cleanupPending();
     const p = {
       id: randomHex(5), uid: String(uid), chat_id, msg_id: 0, kind, url, torrent_file_id,
       title: String(title || 'فیلم').slice(0, 180),
       custom_name: String(custom_name || '').slice(0, 180),
-      cover_file_id: '', cover_mode: 'auto', subtitle: false, intro: true, outro: true, watermark: true, wm_pos: 'tl', created: Date.now(),
+      cover_file_id: '', cover_mode: 'auto', subtitle: false, intro: true, outro: true, watermark: true, wm_pos: 'tl', stream, created: Date.now(),
     };
     const sent = await tg(this.env, 'sendMessage', {
       chat_id, parse_mode: 'HTML', text: this.optPanelText(p), reply_markup: this.optPanelKeyboard(p),
@@ -741,6 +811,12 @@ export class BotDO {
         return;
       }
     }
+    if (action === 'stream') {
+      this.dropPending(pid);
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '📡 شروع آنالیز استریم...' });
+      await this.startStreamProbe(uid, chatId, p.url, p.custom_name || '', msgId);
+      return;
+    }
     if (action === 'start') {
       const wait = this.getJSON(`wait:${uid}`, null);
       if (wait && wait.pid === pid) {
@@ -776,13 +852,58 @@ export class BotDO {
         kind: p.kind, chat_id: chatId, msg_id: msgId, url: p.url || '',
         torrent_file_id: p.torrent_file_id || '', title: p.title || 'فیلم',
         custom_name: p.custom_name || '', cover_file_id: p.cover_file_id || '',
-        opts: { subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false, wm_pos: p.wm_pos || 'tl', wm_pos: p.wm_pos || 'tl' },
+        opts: { subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false, wm_pos: p.wm_pos || 'tl', stream: p.stream || null },
       });
       await this.updateQueuedMsg(j);
       await this.tick();
       return;
     }
     await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'گزینه نامعتبر است.' });
+  }
+
+  // ==================== Stream Analysis (sprobe) ====================
+  async startStreamProbe(uid, chatId, url, customName = '', editMsgId = 0) {
+    const text = '📡 <b>در حال آنالیز صفحه استریم...</b>\n🔎 مرورگر مخفی روی سرور گیت‌هاب صفحه را باز می‌کند و کیفیت‌ها و حجم‌ها را پیدا می‌کند.\n⏳ حدود ۱ تا ۲ دقیقه طول می‌کشد.';
+    let msgId = editMsgId;
+    if (msgId) {
+      await tg(this.env, 'editMessageText', { chat_id: chatId, message_id: msgId, parse_mode: 'HTML', text });
+    } else {
+      const sent = await tg(this.env, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text });
+      msgId = sent.ok && sent.result ? sent.result.message_id : 0;
+    }
+    const probeId = 'p' + randomHex(5);
+    this.saveProbe({
+      id: probeId, site: 'st', url, custom_name: customName || '', title: '',
+      chat_id: chatId, msg_id: msgId, created: Date.now(), options: [],
+    });
+    const r = await this.dispatch({ id: probeId, kind: 'sprobe' });
+    if (!r.ok) {
+      this.dropProbe(probeId);
+      await tg(this.env, 'editMessageText', { chat_id: chatId, message_id: msgId, text: `❌ خطا در ارسال به گیت‌هاب:\n${r.error}` });
+    }
+  }
+
+  // Only videos > 100 MB are shown (the rest is junk/previews); a button reveals the rest.
+  async sendStreamOptions(p, showAll = false) {
+    const all = p.options || [];
+    const big = all.filter((o) => (o.size || 0) > STREAM_MIN_BYTES);
+    const shown = showAll ? all : big;
+    const rows = shown.map((o) => [{
+      text: o.btn, callback_data: `stdl:${p.id}:${all.indexOf(o)}`, style: 'primary',
+    }]);
+    if (!showAll && all.length > big.length) {
+      rows.push([{ text: `👁️ نمایش بقیه (${all.length - big.length} ویدیوی زیر ۱۰۰ مگابایت)`, callback_data: `stdl:${p.id}:all`, style: 'success' }]);
+    }
+    rows.push([{ text: '❌ لغو دانلود', callback_data: `stdl:${p.id}:cancel`, style: 'danger' }]);
+    const head = big.length
+      ? `📡 <b>${escHtml(p.title || 'فیلم استریم')}</b>\n` +
+        (p.duration ? `⏱ مدت‌زمان: <code>${escHtml(p.duration)}</code>\n` : '') +
+        `\n🎬 کیفیت‌های بالای ۱۰۰ مگابایت (${big.length} مورد) — کیفیت و حجم را چک کنید و انتخاب کنید:`
+      : `📡 <b>${escHtml(p.title || 'فیلم استریم')}</b>\n\n⚠️ هیچ ویدیویی بالای ۱۰۰ مگابایت پیدا نشد.\n${all.length ? 'فقط ویدیوهای کوچک پیدا شد؛ اگر خواستید با دکمه زیر ببینیدشان:' : ''}`;
+    await tg(this.env, 'editMessageText', {
+      chat_id: p.chat_id, message_id: p.msg_id, parse_mode: 'HTML',
+      text: head, reply_markup: { inline_keyboard: rows },
+    });
   }
 
   // ==================== Workers AI (free tier only) ====================
@@ -1168,8 +1289,8 @@ export class BotDO {
       }
     }
 
-    const limits = { dl: this.cfg.dl.max, tr: this.cfg.tr.max, tolink: 3, yt: this.cfg.yt.max, tw: this.cfg.yt.max };
-    for (const kind of ['dl', 'tr', 'tolink', 'yt', 'tw']) {
+    const limits = { dl: this.cfg.dl.max, tr: this.cfg.tr.max, tolink: 3, yt: this.cfg.yt.max, tw: this.cfg.yt.max, st: this.cfg.yt.max };
+    for (const kind of ['dl', 'tr', 'tolink', 'yt', 'tw', 'st']) {
       const mine = [...this.jobs.values()].filter((j) => j.kind === kind);
       let active = mine.filter((j) => ACTIVE.includes(j.status)).length;
       const queued = mine.filter((j) => j.status === 'queued').sort((a, b) => a.created - b.created);
@@ -1242,7 +1363,7 @@ export class BotDO {
       const p = this.probes.get(id);
       if (!p) return json({ stop: true });
       if (path === '/hook/start') {
-        return json({ job: { id: p.id, kind: 'mprobe', url: p.url, site: p.site }, cookies: this.kv.cookies || '' });
+        return json({ job: { id: p.id, kind: p.site === 'st' ? 'sprobe' : 'mprobe', url: p.url, site: p.site }, cookies: this.kv.cookies || '' });
       }
       if (path === '/hook/probe_done') {
         if (d.error || !(d.options || []).length) {
@@ -1255,7 +1376,12 @@ export class BotDO {
         }
         p.title = d.title || 'Video';
         p.options = d.options;
+        p.duration = d.duration || '';
         this.saveProbe(p);
+        if (p.site === 'st') {
+          await this.sendStreamOptions(p);
+          return json({ ok: true });
+        }
         const rows = [];
         for (let i = 0; i < p.options.length; i += 2) {
           const row = [
@@ -1293,7 +1419,7 @@ export class BotDO {
         cfg: this.cfg[j.kind] || {},
         link_hours: this.cfg.link_hours,
         store: this.env.STORE_CHAT || '',
-        cookies: (j.kind === 'yt' || j.kind === 'tw') ? (this.kv.cookies || '') : '',
+        cookies: (j.kind === 'yt' || j.kind === 'tw' || j.kind === 'st') ? (this.kv.cookies || '') : '',
       });
     }
     if (path === '/hook/hb') {
