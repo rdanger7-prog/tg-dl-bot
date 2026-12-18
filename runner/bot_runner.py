@@ -373,18 +373,23 @@ def stream_option(label, size, approx, spec):
     }
 
 
-def ytdlp_stream_options(url, cookies_text):
+def ytdlp_stream_options(url, cookies_text, diag=None):
     """Fast path: yt-dlp generic/specific extractor. Returns (title, dur, options)."""
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings", "-J"] \
         + write_cookies_file(cookies_text) + ["--", url]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=45, errors="replace")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, errors="replace")
         if r.returncode != 0:
-            print(f"[sprobe] yt-dlp rc={r.returncode} err={(r.stderr or '')[-300:]}", flush=True)
+            err1 = ((r.stderr or "").strip().splitlines() or [""])[-1][:160]
+            print(f"[sprobe] yt-dlp rc={r.returncode} err={err1}", flush=True)
+            if diag is not None:
+                diag.append(f"yt-dlp: rc={r.returncode} {err1}")
             return "", 0, []
         info = json.loads(r.stdout)
     except Exception as e:
         print(f"[sprobe] yt-dlp probe exception: {e}", flush=True)
+        if diag is not None:
+            diag.append(f"yt-dlp: {type(e).__name__}")
         return "", 0, []
     if info.get("entries"):
         info = next((e for e in info["entries"] if e), info)
@@ -394,6 +399,8 @@ def ytdlp_stream_options(url, cookies_text):
     best_audio = max(auds, key=lambda f: f.get("abr") or f.get("tbr") or 0) if auds else None
     best_audio_sz = est_size(best_audio, dur) if best_audio else 0
     print(f"[sprobe] yt-dlp formats={len(fmts)} dur={dur}", flush=True)
+    if diag is not None:
+        diag.append(f"yt-dlp: formats={len(fmts)}")
     vids = {}
     for f in fmts:
         if f.get("vcodec") == "none":
@@ -465,7 +472,7 @@ def hls_duration(text):
     return sum(float(x) for x in re.findall(r"#EXTINF:([\d.]+)", text))
 
 
-def sniff_stream(url):
+def sniff_stream(url, diag=None):
     """Hidden-browser capture (Lagor approach, simplified). Returns (cands, title, cookie_header)."""
     from playwright.sync_api import sync_playwright
     found, order = {}, []
@@ -512,8 +519,14 @@ def sniff_stream(url):
                 "--autoplay-policy=no-user-gesture-required"]
         try:
             browser = p.chromium.launch(headless=True, channel="chrome", args=args)
-        except Exception:
+            if diag is not None:
+                diag.append("browser: system Chrome")
+        except Exception as e:
+            if diag is not None:
+                diag.append(f"browser: chrome failed ({type(e).__name__}), trying chromium")
             browser = p.chromium.launch(headless=True, args=args)
+            if diag is not None:
+                diag.append("browser: playwright chromium")
         try:
             ctx = browser.new_context(user_agent=STREAM_UA, ignore_https_errors=True,
                                       viewport={"width": 1366, "height": 768}, locale="en-US")
@@ -767,51 +780,75 @@ def enrich_stream_candidates(cands, cookie):
     return options
 
 
+def _diag_txt(diag):
+    """Compact, safe diagnostic summary for the bot error message."""
+    out = []
+    for d in diag or []:
+        d = re.sub(r"https?://\S+", "<url>", str(d))[:180]
+        if d and d not in out:
+            out.append(d)
+    return "\n".join(out[-6:])
+
+
 def run_sprobe(url, cookies_text):
+    # Lagor-proven order: yt-dlp probe and hidden-browser sniff run IN
+    # PARALLEL, results merged. One attempt each -> bounded time
+    # (yt-dlp <=30s, sniff <=~75s, enrich bounded by per-request timeouts).
+    import threading
+    diag, res = [], {"title": "", "dur": 0, "yt": [], "sn": []}
+    t0 = time.time()
+
+    def run_yt():
+        try:
+            t, d, o = ytdlp_stream_options(url, cookies_text, diag)
+            res["title"] = res["title"] or t
+            res["dur"] = res["dur"] or d
+            res["yt"] = o
+            diag.append(f"yt-dlp: options={len(o)}")
+        except Exception as e:
+            diag.append(f"yt-dlp: {type(e).__name__}: {e}"[:180])
+
+    def run_sniff():
+        try:
+            cands, page_title, cookie = sniff_stream(url, diag)
+            res["title"] = res["title"] or page_title
+            diag.append(f"sniff: candidates={len(cands)}")
+            res["sn"] = enrich_stream_candidates(cands, cookie)
+            diag.append(f"sniff: enriched={len(res['sn'])}")
+        except Exception as e:
+            diag.append(f"sniff: {type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}"[:180])
+
     try:
-        title, dur, options = "", 0, []
-        for attempt in (1, 2):
-            t2, d2, o2 = ytdlp_stream_options(url, cookies_text)
-            title, dur = title or t2, dur or d2
-            if o2:
-                options = o2
-                break
-            print(f"[sprobe] yt-dlp attempt {attempt}: 0 options", flush=True)
-        big = [o for o in options if o["size"] > 20 * MiB]
-        print(f"[sprobe] yt-dlp options={len(options)} big={len(big)}", flush=True)
-        if not big:
-            # No usable big option from yt-dlp for ANY reason -> browser sniff
-            # (Lagor method, proven on these sites), retry once if empty.
-            for attempt in (1, 2):
-                try:
-                    cands, page_title, cookie = sniff_stream(url)
-                except Exception as e:
-                    print(f"[sprobe] sniff attempt {attempt} exception: {e}", flush=True)
-                    cands, page_title, cookie = [], "", ""
-                print(f"[sprobe] sniff attempt {attempt}: candidates={len(cands)}", flush=True)
-                title = title or page_title
-                browser_opts = enrich_stream_candidates(cands, cookie)
-                print(f"[sprobe] sniff attempt {attempt}: enriched={len(browser_opts)}", flush=True)
-                seen = {(o["label"], o["size"]) for o in options}
-                options += [o for o in browser_opts if (o["label"], o["size"]) not in seen]
-                if options:
-                    break
-            if not dur:
-                dur = max((o["spec"].get("duration") or 0 for o in options), default=0)
+        ths = [threading.Thread(target=run_yt, daemon=True),
+               threading.Thread(target=run_sniff, daemon=True)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join(timeout=150)
+        options, seen = [], set()
+        for o in res["sn"] + res["yt"]:  # browser-captured first (Lagor-proven)
+            k = (o["label"], o["size"])
+            if k not in seen:
+                seen.add(k)
+                options.append(o)
+        dur = res["dur"] or max((o["spec"].get("duration") or 0 for o in options), default=0)
         options.sort(key=lambda o: -o["size"])
-        print(f"[sprobe] final options={len(options)}", flush=True)
+        diag.append(f"total: options={len(options)} in {int(time.time() - t0)}s")
+        print("[sprobe] " + " | ".join(diag), flush=True)
         if not options:
             hook("/hook/probe_done", {"error": "هیچ استریم ویدیویی در این صفحه پیدا نشد. "
-                                      "ممکن است سایت لاگین/DRM داشته باشد یا پخش‌کننده‌اش خاص باشد."})
+                                      "ممکن است سایت لاگین/DRM داشته باشد یا پخش‌کننده‌اش خاص باشد.\n"
+                                      + _diag_txt(diag)})
             return
         hook("/hook/probe_done", {
-            "title": (title or "فیلم استریم")[:150],
+            "title": (res["title"] or "فیلم استریم")[:150],
             "duration": fmt_time(dur) if dur else "",
             "options": options[:20],
         })
     except Exception as e:
         print(f"[sprobe] fatal: {e}", flush=True)
-        hook("/hook/probe_done", {"error": "خطا در بررسی لینک؛ دوباره تلاش کنید."})
+        hook("/hook/probe_done", {"error": "خطا در بررسی لینک؛ دوباره تلاش کنید.\n"
+                                  + _diag_txt(diag + [f"fatal: {type(e).__name__}"])})
 
 
 def _ffmpeg_stream(job, spec, out_dir):
