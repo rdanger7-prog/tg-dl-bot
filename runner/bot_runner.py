@@ -345,7 +345,7 @@ def download_with_ytdlp(job, cookies_text):
 # Adapted from Carter's Lagor panel: a hidden browser on the GitHub runner
 # opens the page, captures media requests (HLS/DASH/file), then each quality
 # is enriched with resolution + size (exact for files, ~estimated for HLS
-# from bandwidth x duration). Worker hides everything <= 100 MB.
+# from bandwidth x duration). Worker hides everything <= 20 MB.
 STREAM_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 MEDIA_RE = re.compile(r"\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|flv)(?:$|[?#&;/])", re.I)
@@ -405,8 +405,26 @@ def ytdlp_stream_options(url, cookies_text):
             fmt = f"{f['format_id']}+{best_audio['format_id']}/best"
         else:
             fmt = f"{f['format_id']}/best"
-        options.append(stream_option(f"{h}p", sz, approx,
-                                     {"type": "ytdlp", "url": url, "format": fmt, "duration": dur}))
+        # Prefer the format's OWN direct stream URL: re-running yt-dlp on the
+        # page URL at download time can fail in the extractor (e.g. xhamster
+        # KeyError('videoModel')) even though probing worked.
+        direct = f.get("url") or ""
+        proto = (f.get("protocol") or "").lower()
+        hdrs = dict(f.get("http_headers") or {})
+        if direct and ("m3u8" in proto or ".m3u8" in direct):
+            spec = {"type": "hls", "url": direct, "duration": dur, "headers": hdrs}
+            if f.get("acodec") in (None, "none") and best_audio and best_audio.get("url"):
+                spec["audio_url"] = best_audio["url"]
+        elif direct and ("dash" in proto or ".mpd" in direct):
+            spec = {"type": "dash", "url": direct, "duration": dur, "headers": hdrs}
+        elif direct and proto in ("https", "http"):
+            spec = {"type": "file", "url": direct, "duration": dur, "headers": hdrs}
+            if f.get("acodec") in (None, "none") and best_audio and best_audio.get("url"):
+                spec = {"type": "mux", "url": direct, "audio_url": best_audio["url"],
+                        "duration": dur, "headers": hdrs}
+        else:
+            spec = {"type": "ytdlp", "url": url, "format": fmt, "duration": dur}
+        options.append(stream_option(f"{h}p", sz, approx, spec))
     return (info.get("title") or "")[:150], dur, options
 
 
@@ -737,7 +755,7 @@ def enrich_stream_candidates(cands, cookie):
 def run_sprobe(url, cookies_text):
     try:
         title, dur, options = ytdlp_stream_options(url, cookies_text)
-        big = [o for o in options if o["size"] > 100 * MiB]
+        big = [o for o in options if o["size"] > 20 * MiB]
         if not big:
             # yt-dlp found nothing big -> hidden browser sniff (Lagor approach)
             try:
@@ -767,40 +785,24 @@ def run_sprobe(url, cookies_text):
         hook("/hook/probe_done", {"error": str(e)[:300]})
 
 
-def download_stream(job, cookies_text):
-    spec = (job.get("opts") or {}).get("stream") or {}
-    stype = spec.get("type") or "ytdlp"
-    if stype == "ytdlp":
-        job = dict(job)
-        job["opts"] = {**(job.get("opts") or {}), "format": spec.get("format") or "bv*+ba/b", "mode": "video"}
-        return download_with_ytdlp(job, cookies_text)
-
-    out_dir = WORK / "st_out"
-    out_dir.mkdir(parents=True, exist_ok=True)
+def _ffmpeg_stream(job, spec, out_dir):
+    """ffmpeg stream-copy of an HLS/DASH/mux spec with captured headers."""
     out = out_dir / "stream.mp4"
     headers = spec.get("headers") or {}
-    if stype == "file":
-        # aria2 with captured headers (fast, resumable-ish)
-        cmd = ["aria2c", "-x", "8", "-s", "8", "--summary-interval=5",
-               "--console-log-level=warn", "-d", str(out_dir), "-o", "stream.mp4"]
-        for k, v in headers.items():
-            cmd.append(f"--header={k}: {v}")
-        cmd.append(spec["url"])
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3000, errors="replace")
-        if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-            raise RuntimeError("دانلود فایل استریم ناموفق بود.")
-        return [out]
-
-    # HLS / DASH: ffmpeg stream-copy merge with captured headers
     dur = float(spec.get("duration") or 0)
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"]
     hdr = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
     if hdr:
         cmd += ["-headers", hdr]
-    cmd += ["-i", spec["url"], "-c", "copy", "-bsf:a", "aac_adtstoasc", str(out)]
+    cmd += ["-i", spec["url"]]
+    if spec.get("audio_url"):
+        if hdr:
+            cmd += ["-headers", hdr]
+        cmd += ["-i", spec["audio_url"], "-map", "0:v?", "-map", "1:a?"]
+    cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc", str(out)]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, bufsize=1, errors="replace")
-    last_ui, last_hb, last_err = 0.0, 0.0, ""
+    last_ui, last_hb = 0.0, 0.0
     for raw in p.stdout:
         line = raw.strip()
         if line.startswith("out_time_ms=") and dur:
@@ -819,15 +821,68 @@ def download_stream(job, cookies_text):
                 edit_progress(job["chat_id"], job["msg_id"], job["title"],
                               "📡 در حال دانلود استریم...", pct, 100, 0)
                 last_ui = now
-        elif line and "error" in line.lower():
-            last_err = line
     if p.wait() != 0 or not out.exists() or out.stat().st_size == 0:
-        # fallback: yt-dlp on the stream URL itself
-        job2 = dict(job)
-        job2["url"] = spec["url"]
-        job2["opts"] = {**(job.get("opts") or {}), "format": "bv*+ba/b", "mode": "video"}
-        return download_with_ytdlp(job2, cookies_text)
+        raise RuntimeError("دانلود استریم ناموفق بود؛ لینک ممکن است منقضی شده باشد. "
+                           "لینک صفحه را دوباره با /stream بفرستید.")
     return [out]
+
+
+def _direct_stream_download(job, spec):
+    """Download a concrete captured stream URL. Never yt-dlp on a page URL."""
+    stype = spec.get("type")
+    out_dir = WORK / "st_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if stype == "file":
+        out = out_dir / "stream.mp4"
+        headers = spec.get("headers") or {}
+        cmd = ["aria2c", "-x", "8", "-s", "8", "--summary-interval=5",
+               "--console-log-level=warn", "-d", str(out_dir), "-o", "stream.mp4"]
+        for k, v in headers.items():
+            cmd.append(f"--header={k}: {v}")
+        cmd.append(spec["url"])
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3000, errors="replace")
+        if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+            raise RuntimeError("دانلود فایل استریم ناموفق بود؛ لینک را دوباره با /stream بفرستید.")
+        return [out]
+    return _ffmpeg_stream(job, spec, out_dir)  # hls / dash / mux
+
+
+def download_stream(job, cookies_text):
+    spec = (job.get("opts") or {}).get("stream") or {}
+    stype = spec.get("type") or "ytdlp"
+    # Captured direct stream -> download it directly, no yt-dlp extractor.
+    if stype in ("hls", "dash", "file", "mux") and spec.get("url"):
+        try:
+            return _direct_stream_download(job, spec)
+        except RuntimeError:
+            # Token may have expired: re-sniff the page once and retry direct.
+            try:
+                cands, _t, cookie = sniff_stream(job["url"])
+                opts = enrich_stream_candidates(cands, cookie)
+            except Exception:
+                opts = []
+            label = spec.get("label")
+            match = next((o for o in opts if o["label"] == label), None) or (opts[0] if opts else None)
+            if match:
+                return _direct_stream_download(job, match["spec"])
+            raise
+    # Legacy / no direct URL: yt-dlp on the page, but on extractor failure
+    # fall back to browser re-sniff + direct download; short Persian error.
+    try:
+        job2 = dict(job)
+        job2["opts"] = {**(job.get("opts") or {}), "format": spec.get("format") or "bv*+ba/b", "mode": "video"}
+        return download_with_ytdlp(job2, cookies_text)
+    except Exception:
+        try:
+            cands, _t, cookie = sniff_stream(job["url"])
+            opts = enrich_stream_candidates(cands, cookie)
+        except Exception:
+            opts = []
+        label = spec.get("label")
+        match = next((o for o in opts if o["label"] == label), None) or (opts[0] if opts else None)
+        if match:
+            return _direct_stream_download(job, match["spec"])
+        raise RuntimeError("دانلود این استریم ناموفق بود. لینک صفحه را دوباره با /stream بفرستید.")
 
 
 # ---------------- Fast Parallel File -> Direct Link (Telethon) ----------------
@@ -2134,12 +2189,15 @@ def main():
         )
         hook("/hook/done", {})
     except Exception as e:
+        msg = str(e)
+        if msg.startswith("ERROR:") or "extractor" in msg.lower() or "yt-dlp" in msg.lower():
+            msg = "دانلود ناموفق بود؛ سایت یا لینک پاسخ نداد. دوباره تلاش کنید."
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
-            json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": f"❌ خطا:\n{str(e)[:300]}"},
+            json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": f"❌ خطا:\n{msg[:300]}"},
             timeout=15,
         )
-        hook("/hook/fail", {"error": str(e)[:300]})
+        hook("/hook/fail", {"error": msg[:300]})
     finally:
         shutil.rmtree(WORK, ignore_errors=True)
 
