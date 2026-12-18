@@ -42,7 +42,7 @@ jobs:
           pip_pkgs="pyrofork tgcrypto pillow arabic-reshaper python-bidi requests"
           case "$KIND" in
             yt|tw|mprobe) pip_pkgs="$pip_pkgs yt-dlp[default]" ;;
-            sprobe|st) pip_pkgs="$pip_pkgs yt-dlp[default] playwright" ;;
+            sprobe|st) pip_pkgs="$pip_pkgs yt-dlp[default,curl-cffi] playwright" ;;
             tolink) pip_pkgs="$pip_pkgs telethon" ;;
           esac
           python3 -m pip install -q $pip_pkgs
