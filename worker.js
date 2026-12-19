@@ -121,6 +121,9 @@ export class BotDO {
     if (url.pathname.startsWith('/hook/') && request.method === 'POST') {
       return this.handleRunnerHook(request, url.pathname);
     }
+    if (url.pathname === '/internal/intake' && request.method === 'POST') {
+      return this.handleInternalIntake(request);
+    }
     if (url.pathname.startsWith('/ai/') && request.method === 'POST') {
       return this.handleAi(request, url);
     }
@@ -945,7 +948,7 @@ export class BotDO {
       { film_key: filmKey },
       { timeoutMs: 8000 });
     const status = String((res && res.status) || '');
-    if (!['published', 'queued', 'none'].includes(status)) {
+    if (!['published', 'queued', 'none', 'waiting_magnet'].includes(status)) {
       throw new Error(`پاسخ وضعیت فیلم نامعتبر بود (${status || 'خالی'})`);
     }
     return status;
@@ -972,7 +975,12 @@ export class BotDO {
     // Start gate re-checks synchronously, so just drop the result.
     p = this.getPending(pid);
     if (!p || p.film_key !== filmKey || p.dup_confirmed) return p;
-    if (status === 'published' || status === 'queued') {
+    if (status === 'waiting_magnet') {
+      // Phase 4: the film sits in the publish queue waiting for THIS
+      // magnet — that is the intended path, not a duplicate.
+      p.dup_status = 'none';
+      p.dup_error = '';
+    } else if (status === 'published' || status === 'queued') {
       p.dup_status = status;
       p.dup_error = '';
     } else if (this.localDupFilm(filmKey)) {
@@ -1052,6 +1060,64 @@ export class BotDO {
     if (!checked || !this.getPending(p.id)) return { blocked: true, cancelled: true };
     Object.assign(p, checked);
     return { blocked: this.dupWarning(p) && !p.dup_confirmed };
+  }
+
+  // Phase 4 brain intake: Janfada Post hands Carter's magnet/direct
+  // link for a waiting-magnet film here (AUTO_KEY). Same options
+  // panel defaults (intro/outro/watermark on), started immediately
+  // into the existing sequential NB download queue; progress lands
+  // in Carter's downloader chat. Admin-only semantics preserved.
+  async handleInternalIntake(request) {
+    if (!this.env.AUTO_KEY
+        || request.headers.get('x-auto-key') !== this.env.AUTO_KEY) {
+      return json({ ok: false, error: 'forbidden' }, 403);
+    }
+    const body = await request.json().catch(() => ({}));
+    const uid = String(body.user_id || '');
+    if (!this.isAdmin(uid)) return json({ ok: false, error: 'not_admin' }, 403);
+    const nbUrl = String(body.nb_url || '');
+    const magnet = String(body.magnet || '');
+    const direct = String(body.direct_url || '');
+    if (!/naughtyblog\./i.test(nbUrl) || (!/^magnet:\?/i.test(magnet)
+        && !/^https:\/\/\S+$/i.test(direct))) {
+      return json({ ok: false, error: 'bad_intake' }, 400);
+    }
+    const chatId = Number(this.env.ADMIN_ID || uid);
+    const pid = randomHex(5);
+    // Carter 2026-12-19: Janfada Post already extracted this film and
+    // derived the auto filename — apply it immediately and do NOT
+    // re-run NaughtyBlog extraction in the downloader for this job.
+    const preFilename = String(body.filename || '').trim();
+    const preMeta = (body.metadata && typeof body.metadata === 'object')
+      ? body.metadata : null;
+    if (!preFilename) {
+      this.state.waitUntil(this.extractNbMeta(pid, nbUrl)
+        .catch((e) => console.error('brain intake extract', e)));
+    }
+    const p = await this.createOptPanel({
+      id: pid, uid, chat_id: chatId,
+      kind: magnet ? 'tr' : 'dl', url: magnet || direct,
+      title: String(body.title || '').slice(0, 180)
+        || magnetTitle(magnet, ''),
+      custom_name: preFilename
+        ? sanitizeAutoFilename(preFilename).name : '',
+      nb_url: nbUrl,
+      film_key: /^[A-Za-z0-9_-]{1,64}$/.test(String(body.film_key || ''))
+        ? String(body.film_key) : null,
+      meta: preMeta, meta_status: preFilename ? 'ok' : 'extracting',
+      name_source: 'auto',
+    });
+    const gate = await this.ensureDupGate(p);
+    if (gate.blocked) {
+      return json({ ok: false, error: 'duplicate_gate',
+        dup_status: (this.getPending(pid) || {}).dup_status || '' }, 409);
+    }
+    const ready = this.getPending(pid) || p;
+    const job = await this.startFromPanel(ready, uid, chatId, ready.msg_id);
+    return json({
+      ok: true, job_id: job?.id || '',
+      queue_position: job ? this.queuePosition(job) : 0,
+    });
   }
 
   async handleOptCallback(cq, uid, chatId, msgId, data) {

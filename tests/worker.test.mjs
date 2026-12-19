@@ -1274,3 +1274,37 @@ test('nb cache hit landing before panel save is not dropped', async () => {
     assert.equal(pending.custom_name, AUTO_META.filename);
   } finally { restore(); }
 });
+
+test('brain intake: precomputed filename applied, no re-extraction', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    bot.env.AUTO_KEY = 'autokey';
+    bot.sql = { exec: () => {} };
+    bot.setKV = (k, v) => { bot.kv[k] = v; };
+    let extracts = 0;
+    bot.extractNbMeta = async () => { extracts++; };
+    bot.ensureDupGate = async () => ({ blocked: false });
+    const req = new Request('https://internal/internal/intake', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-auto-key': 'autokey' },
+      body: JSON.stringify({
+        nb_url: 'https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/',
+        film_key: 'fk123', magnet: MAGNET, user_id: '777',
+        title: 'STUCK in a Desk Chair',
+        filename: '@Janfadaxxx Katy Rose & Daruma Rai - STUCK in a Desk Chair.mp4',
+        metadata: { title: 'STUCK in a Desk Chair', studio: 'FakeHub' },
+      }),
+    });
+    const res = await bot.handleInternalIntake(req);
+    const body = await res.json();
+    assert.equal(body.ok, true, JSON.stringify(body));
+    assert.equal(extracts, 0, 'downloader must not re-run extraction');
+    const job = [...bot.jobs.values()][0];
+    assert.ok(job, 'job started');
+    assert.equal(job.custom_name,
+      '@Janfadaxxx Katy Rose & Daruma Rai - STUCK in a Desk Chair.mp4');
+    assert.equal(job.meta_status, 'ok');
+    assert.equal(job.film_key, 'fk123');
+    assert.equal(job.meta.studio, 'FakeHub');
+  } finally { restore(); }
+});
