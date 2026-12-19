@@ -311,13 +311,13 @@ test('output buttons: status icons + callback data', () => {
   assert.equal(outputState(rec, 'direct'), 'healable');
   const rows = outputButtons(rec);
   assert.deepEqual(rows.flat().map((b) => b.text),
-    ['✅ 📸 اسکرین‌شات', '✅ 🎞 تیزر', '✅ 🎬 فیلم', '⚠️ 🔗 لینک مستقیم']);
+    ['✅ 📸 اسکرین‌شات', '✅ 🎞 تیزر', '✅ 🎬 فیلم', '🔁 تلاش مجدد لینک مستقیم']);
   assert.deepEqual(rows.flat().map((b) => b.callback_data),
     ['out:bcde440bc2ac:screenshot', 'out:bcde440bc2ac:teaser',
      'out:bcde440bc2ac:video', 'out:bcde440bc2ac:direct']);
   rec.outputs.teaser_msg_id = null;
   assert.equal(outputState(rec, 'teaser'), 'missing');
-  assert.equal(outputButtons(rec)[0][1].text, '❌ 🎞 تیزر');
+  assert.ok(outputButtons(rec).flat().some((b) => b.text === '🔁 تلاش مجدد تیزر'));
   rec.outputs.direct_url = null;
   assert.equal(outputState(rec, 'direct'), 'missing');
 });
@@ -434,10 +434,13 @@ test('missing video / no stored film: diagnostic, never re-downloads', async () 
     await bot.handleOutputTap(cq, '777', rec.jobId, 'video');
     await bot.handleOutputTap(cq, '777', rec.jobId, 'teaser');
     assert.equal(bot.jobs.size, 0);
-    const diags = calls.tg.filter((c) => c.method === 'sendMessage' && c.body.text.includes('بدون دانلود دوباره'));
+    const diags = calls.tg.filter((c) => c.method === 'sendMessage' && c.body.text.includes('دانلود خودکار شروع نشد'));
     assert.equal(diags.length, 2);
     assert.ok(diags[0].body.text.includes('مگنت'));
-    assert.equal(diags[0].body.reply_markup.inline_keyboard.flat().length, 4);
+    // ready resend + per-output retry rows + overall retry
+    assert.equal(diags[0].body.reply_markup.inline_keyboard.flat().length, 5);
+    assert.ok(diags[0].body.reply_markup.inline_keyboard.flat()
+      .some((b) => b.callback_data === 'outall:bcde440bc2ac'));
   } finally { restore(); }
 });
 
@@ -460,6 +463,205 @@ test('output tap is admin-only; fix failure clears state with diagnostic', async
     const note = calls.tg.filter((c) => c.method === 'sendMessage').pop();
     assert.ok(note.body.text.includes('ناموفق بود'));
     assert.ok(note.body.text.includes('boom'));
-    assert.equal(note.body.reply_markup.inline_keyboard.flat().length, 4);
+    assert.equal(note.body.reply_markup.inline_keyboard.flat().length, 5);
+  } finally { restore(); }
+});
+
+// ---- 4-line progress message + retry buttons ----
+import { renderProgressText, initialProgState, progressButtons, missingOutputKeys } from '../worker.js';
+
+test('progress render: waiting / active pct / active stage-only / done / error', () => {
+  const state = initialProgState(null, null, '');
+  let text = renderProgressText({ title: 'Film', state, header: '🕒 <b>در صف انتظار...</b>' });
+  assert.ok(text.includes('📸 اسکرین‌شات: ⏳ در انتظار <code>[░░░░░░░░░░░░] 0%</code>'));
+  assert.ok(text.includes('🎞 تیزر: ⏳ در انتظار'));
+  assert.ok(text.includes('🎬 فیلم: ⏳ در انتظار'));
+  assert.ok(text.includes('🔗 لینک مستقیم: ⏳ در انتظار'));
+
+  state.video = { state: 'active', pct: 42, stage: '🧲 در حال دانلود تورنت' };
+  state.screenshot = { state: 'active', pct: null, stage: 'در حال ارسال اسکرین‌شات' };
+  state.teaser = { state: 'done', pct: 100, stage: '' };
+  state.direct = { state: 'error', pct: null, stage: 'ساخت لینک مستقیم ناموفق بود' };
+  text = renderProgressText({ title: 'Film', state, detail: '📦 <code>800 MB / 1.90 GB</code>' });
+  assert.ok(text.includes('🎬 فیلم: 🔄 🧲 در حال دانلود تورنت <code>[█████░░░░░░░] 42%</code>'), text);
+  // no real percentage -> honest stage text, no bar, no fake %
+  const shotLine = text.split('\n').find((l) => l.includes('اسکرین‌شات'));
+  assert.equal(shotLine, '📸 اسکرین‌شات: 🔄 در حال ارسال اسکرین‌شات');
+  assert.ok(text.includes('🎞 تیزر: ✅ آماده <code>[████████████] 100%</code>'));
+  assert.ok(text.includes('🔗 لینک مستقیم: ❌ خطا (ساخت لینک مستقیم ناموفق بود)'));
+});
+
+test('progress buttons: overall only when something is incomplete', () => {
+  const rec = stuckRec();
+  rec.outputs.direct_msg_id = 409;
+  rec.status = 'done';
+  assert.deepEqual(missingOutputKeys(rec), []);
+  assert.ok(!progressButtons(rec).flat().some((b) => b.callback_data.startsWith('outall:')));
+  rec.outputs.teaser_msg_id = null;
+  rec.status = 'error';
+  const rows = progressButtons(rec);
+  assert.ok(rows.flat().some((b) => b.text === '🔁 تلاش مجدد تیزر' &&
+    b.callback_data === 'out:bcde440bc2ac:teaser'));
+  assert.ok(rows.flat().some((b) => b.text === '🔁 تلاش مجدد کلی (فقط مراحل ناقص)' &&
+    b.callback_data === 'outall:bcde440bc2ac'));
+  // ready outputs keep separate resend buttons
+  assert.ok(rows.flat().some((b) => b.text === '✅ 📸 اسکرین‌شات'));
+});
+
+test('precreate: progress record + job spec for plain direct job, queued 4 lines', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const j = bot.addJob({ kind: 'dl', chat_id: 777, msg_id: 555, url: 'https://x/f.mp4', title: 'Film' });
+    const rec = bot.precreateAuto(j);
+    assert.equal(rec.prog_msg_id, 555);
+    assert.equal(rec.job_spec.url, 'https://x/f.mp4');
+    assert.equal(rec.status, 'awaiting_outputs');
+    await bot.updateQueuedMsg(j);
+    const edit = calls.tg.find((c) => c.method === 'editMessageText');
+    assert.equal(edit.body.message_id, 555);
+    assert.ok(edit.body.text.includes('📸 اسکرین‌شات: ⏳ در انتظار'));
+    assert.ok(edit.body.text.includes('🔗 لینک مستقیم: ⏳ در انتظار'));
+    assert.equal(edit.body.reply_markup.inline_keyboard[0][0].callback_data, `cancel:${j.id}`);
+  } finally { restore(); }
+});
+
+test('retry-all: film ready -> sequential fixout queue, no re-download, then automation', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec();
+    rec.outputs.teaser_msg_id = null;
+    rec.outputs.direct_url = null;
+    rec.outputs.video_file_id = 'VFID';
+    rec.prog_msg_id = 555;
+    rec.job_spec = { kind: 'tr', url: MAGNET, title: 'Film', opts: {} };
+    bot.saveAuto(rec);
+    await bot.handleRetryAll(cq, '777', rec.jobId);
+    await calls.waitUntil[calls.waitUntil.length - 1];
+    assert.equal(bot.jobs.size, 1);
+    let job = [...bot.jobs.values()][0];
+    assert.equal(job.kind, 'fixout');
+    assert.equal(job.fix_key, 'teaser');
+    assert.equal(job.msg_id, 555); // same progress message
+    assert.equal(job.url, '');
+    // finish teaser -> direct fix starts automatically (queue)
+    bot.dropJob(job.id);
+    await bot.finishFixOutput(job, { fix_key: 'teaser', teaser_msg_id: 412, teaser_file_id: 'TF2' });
+    assert.equal(bot.jobs.size, 1);
+    job = [...bot.jobs.values()][0];
+    assert.equal(job.fix_key, 'direct');
+    bot.dropJob(job.id);
+    await bot.finishFixOutput(job, {
+      fix_key: 'direct',
+      direct_url: 'https://dl.example/dl/4102444800/sig/mfid/path/film.mp4',
+      direct_msg_id: 901,
+    });
+    await calls.waitUntil[calls.waitUntil.length - 1];
+    assert.equal(bot.loadAuto(rec.jobId).status, 'done');
+    assert.equal(calls.main.length, 1);
+    assert.equal(calls.post.length, 1);
+  } finally { restore(); }
+});
+
+test('retry-all: film missing -> explicit re-download of incomplete stages only', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec();
+    rec.outputs.video_msg_id = null;
+    rec.outputs.direct_url = null;
+    rec.prog_msg_id = 555;
+    rec.job_spec = { kind: 'tr', url: MAGNET, title: 'Film', custom_name: 'Film', opts: {} };
+    bot.saveAuto(rec);
+    await bot.handleRetryAll(cq, '777', rec.jobId);
+    assert.equal(bot.jobs.size, 1);
+    const job = [...bot.jobs.values()][0];
+    assert.equal(job.kind, 'tr');
+    assert.equal(job.url, MAGNET);
+    assert.equal(job.msg_id, 555);
+    assert.equal(job.retry_for, rec.jobId);
+    // screenshot + teaser already ready: only direct is rebuilt
+    assert.deepEqual(job.only_outputs, ['direct']);
+    assert.equal(job.prev_outputs.screenshot_msg_id, 11);
+    assert.equal(job.prev_outputs.teaser_msg_id, 12);
+    // second tap while running: no duplicate download
+    await bot.handleRetryAll(cq, '777', rec.jobId);
+    assert.equal(bot.jobs.size, 1);
+    // completion merges into the original record + automation
+    bot.dropJob(job.id);
+    const started = bot.maybeStartAutomation(job, {
+      screenshot_msg_id: 11, teaser_msg_id: 12, video_msg_id: 413,
+      video_file_id: 'VF2',
+      direct_url: 'https://dl.example/dl/4102444800/sig/mfid/path/film.mp4',
+      direct_msg_id: 902, title: 'Film',
+    });
+    assert.equal(started, true);
+    await calls.waitUntil[calls.waitUntil.length - 1];
+    assert.equal(bot.loadAuto(rec.jobId).status, 'done');
+    assert.equal(calls.main.length, 1);
+    assert.deepEqual(calls.tg.filter((c) => c.method === 'copyMessage')
+      .map((c) => c.body.message_id), [11, 12, 413, 902]);
+  } finally { restore(); }
+});
+
+test('finalize error: active line error, waiting stays, retry buttons on same message', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec();
+    rec.outputs = { screenshot_msg_id: 11, title: 'Film' };
+    rec.prog = initialProgState(null, null, '');
+    rec.prog.screenshot = { state: 'done', pct: 100, stage: '' };
+    rec.prog.video = { state: 'active', pct: 42, stage: '🧲 در حال دانلود تورنت' };
+    rec.prog_msg_id = 555;
+    rec.job_spec = { kind: 'tr', url: MAGNET, title: 'Film', opts: {} };
+    bot.saveAuto(rec);
+    await bot.finalizeProgError(
+      { id: rec.jobId, chat_id: 777, msg_id: 555, kind: 'tr', title: 'Film' },
+      'aria2 download error');
+    const edit = calls.tg.filter((c) => c.method === 'editMessageText').pop();
+    assert.equal(edit.body.message_id, 555);
+    assert.ok(edit.body.text.includes('📸 اسکرین‌شات: ✅ آماده'));
+    assert.ok(edit.body.text.includes('🎬 فیلم: ❌ خطا'));
+    assert.ok(edit.body.text.includes('🎞 تیزر: ⏳ در انتظار'));
+    assert.ok(edit.body.text.includes('🔗 لینک مستقیم: ⏳ در انتظار'));
+    const btns = edit.body.reply_markup.inline_keyboard.flat();
+    assert.ok(btns.some((b) => b.text === '🔁 تلاش مجدد فیلم'));
+    assert.ok(btns.some((b) => b.callback_data === 'outall:bcde440bc2ac'));
+    assert.equal(bot.loadAuto(rec.jobId).status, 'error');
+    assert.equal(bot.jobs.size, 0); // nothing restarted by itself
+  } finally { restore(); }
+});
+
+test('hook done with missing teaser: final progress message + retry buttons', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    bot.env.RUNNER_KEY = 'k';
+    const j = bot.addJob({ kind: 'tr', chat_id: 777, msg_id: 555, url: MAGNET, title: 'Film' });
+    bot.precreateAuto(j);
+    const prog = initialProgState(null, null, '');
+    prog.screenshot = { state: 'done', pct: 100, stage: '' };
+    prog.teaser = { state: 'error', pct: null, stage: 'ساخت تیزر ناموفق بود' };
+    prog.video = { state: 'done', pct: 100, stage: '' };
+    prog.direct = { state: 'done', pct: 100, stage: '' };
+    const req = {
+      headers: { get: () => 'k' },
+      json: async () => ({
+        id: j.id, prog,
+        outputs: {
+          screenshot_msg_id: 11, teaser_msg_id: null, video_msg_id: 13,
+          video_file_id: 'VFID',
+          direct_url: 'https://dl.example/dl/4102444800/sig/mfid/path/film.mp4',
+          direct_msg_id: 409, title: 'Film',
+        },
+      }),
+    };
+    await bot.handleRunnerHook(req, '/hook/done');
+    await calls.waitUntil[calls.waitUntil.length - 1];
+    const edits = calls.tg.filter((c) => c.method === 'editMessageText' && c.body.message_id === 555);
+    assert.ok(edits.length >= 1);
+    const final = edits[edits.length - 1];
+    assert.ok(final.body.text.includes('🎞 تیزر: ❌ خطا'), final.body.text);
+    assert.ok(final.body.text.includes('🎬 فیلم: ✅ آماده'));
+    const btns = final.body.reply_markup.inline_keyboard.flat();
+    assert.ok(btns.some((b) => b.text === '🔁 تلاش مجدد تیزر'));
+    assert.ok(btns.some((b) => b.callback_data === `outall:${j.id}`));
   } finally { restore(); }
 });

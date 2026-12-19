@@ -125,16 +125,193 @@ def safe_filename(name, mime="", fallback_ext=""):
     return (stem[:140].strip() or "file") + ext
 
 
-def edit_progress(chat_id, msg_id, title, stage, done, total, speed, peers=None):
-    pct = (done * 100 / total) if total > 0 else 0.0
+# ---- 4-line output progress (screenshot / teaser / film / direct) ----
+# Same message the worker created; edited in place, never spammed.
+# pct is only ever a real measured value (download/upload bytes,
+# sheet frames, teaser ffmpeg time, direct-link chunks); stages
+# without a real percentage render honest stage text, no fake %.
+PROG_DEFS = [
+    ("screenshot", "📸", "اسکرین‌شات"),
+    ("teaser", "🎞", "تیزر"),
+    ("video", "🎬", "فیلم"),
+    ("direct", "🔗", "لینک مستقیم"),
+]
+PROG = {}
+PROG_ENABLED = False
+PROG_TITLE = ""
+PROG_DETAIL = ""
+PROG_LAST_EDIT = [0.0]
+OUTPUTS_CURRENT = {}
+
+
+def _prog_waiting():
+    return {"state": "waiting", "pct": 0, "stage": ""}
+
+
+def prog_reset(job):
+    """Initial 4-line state from carried-over outputs / fix target."""
+    global PROG, PROG_ENABLED, PROG_TITLE, PROG_DETAIL, OUTPUTS_CURRENT
+    kind = job.get("kind") or KIND
+    PROG_ENABLED = kind in ("tr", "st", "dl", "yt", "tw", "fixout")
+    PROG_TITLE = job.get("custom_name") or job.get("title") or "فیلم"
+    PROG_DETAIL = ""
+    prev = job.get("prev_outputs") or {}
+    OUTPUTS_CURRENT = {k: v for k, v in prev.items() if v not in (None, "")}
+    # [] is meaningful: rebuild none of screenshot/teaser/direct
+    # (only the film). None/absent means a normal full job.
+    only = set(job["only_outputs"]) if isinstance(job.get("only_outputs"), list) else None
+    fix_key = job.get("fix_key") if kind == "fixout" else ""
+    ready = {
+        "screenshot": bool(prev.get("screenshot_msg_id") or prev.get("screenshot_file_id")),
+        "teaser": bool(prev.get("teaser_msg_id") or prev.get("teaser_file_id")),
+        "video": bool(prev.get("video_msg_id") or prev.get("video_file_id")),
+        "direct": bool(str(prev.get("direct_url") or "").startswith("https://")
+                       and prev.get("direct_msg_id")),
+    }
+    PROG = {}
+    for key, _emoji, _label in PROG_DEFS:
+        if ready[key] or (fix_key and key == "video") or \
+                (only is not None and key != "video" and key not in only):
+            PROG[key] = {"state": "done", "pct": 100, "stage": ""}
+        elif key == "direct" and str(prev.get("direct_url") or "").startswith("https://"):
+            PROG[key] = {"state": "warn", "pct": None, "stage": "لینک آماده‌ست؛ پیامش نیست"}
+        else:
+            PROG[key] = _prog_waiting()
+    return PROG
+
+
+def prog_bar(pct, length=12):
+    pct = max(0.0, min(100.0, float(pct or 0)))
+    filled = int(round(length * pct / 100))
+    return "█" * filled + "░" * (length - filled)
+
+
+def render_progress_text(state, title, header="", footer="", detail=""):
+    lines = []
+    if header:
+        lines.append(header)
+    lines.append(f"🎬 <b>{html.escape(str(title or 'فیلم')[:120])}</b>")
+    lines.append("━━━━━━━━━━━━━━━━━━")
+    for key, emoji, label in PROG_DEFS:
+        st = state.get(key) or _prog_waiting()
+        head = f"{emoji} {label}:"
+        stage = html.escape(str(st.get("stage") or ""))
+        if st.get("state") == "done":
+            lines.append(f"{head} ✅ آماده <code>[{prog_bar(100)}] 100%</code>")
+        elif st.get("state") == "active" and st.get("pct") is not None:
+            pct = max(0.0, min(100.0, float(st.get("pct") or 0)))
+            lines.append(f"{head} 🔄 {stage or 'در حال پردازش'} "
+                         f"<code>[{prog_bar(pct)}] {round(pct)}%</code>")
+        elif st.get("state") == "active":
+            lines.append(f"{head} 🔄 {stage or 'در حال پردازش…'}")
+        elif st.get("state") == "error":
+            lines.append(f"{head} ❌ خطا" + (f" ({stage})" if stage else ""))
+        elif st.get("state") == "warn":
+            lines.append(f"{head} ⚠️ {stage or 'ناقص'}")
+        elif st.get("state") == "na":
+            lines.append(f"{head} ➖ ندارد")
+        else:
+            lines.append(f"{head} ⏳ در انتظار <code>[{prog_bar(0)}] 0%</code>")
+    if detail:
+        lines.append(detail)
+    if footer:
+        lines.append(footer.lstrip("\n"))
+    return "\n".join(lines)
+
+
+def hb_payload(status):
+    body = {"status": status}
+    if PROG_ENABLED:
+        body["prog"] = {k: dict(v) for k, v in PROG.items()}
+        if OUTPUTS_CURRENT:
+            body["outputs"] = dict(OUTPUTS_CURRENT)
+    return body
+
+
+def hook_hb(status):
+    return hook("/hook/hb", hb_payload(status))
+
+
+def prog_edit(job, header="", footer="", buttons=True, force=False):
+    if not PROG_ENABLED or not job.get("msg_id"):
+        return
+    now = time.time()
+    if not force and now - PROG_LAST_EDIT[0] < 2.0:
+        return
+    PROG_LAST_EDIT[0] = now
+    payload = {
+        "chat_id": job["chat_id"], "message_id": job["msg_id"],
+        "parse_mode": "HTML",
+        "text": render_progress_text(PROG, PROG_TITLE, header, footer, PROG_DETAIL),
+    }
+    if buttons:
+        payload["reply_markup"] = {"inline_keyboard": [[
+            {"text": "❌ لغو", "callback_data": f"cancel:{JOB_ID}", "style": "danger"}]]}
+    try:
+        requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
+                      json=payload, timeout=15)
+    except Exception:
+        pass
+
+
+def prog_set(job, key, state, stage="", pct=None, header="", footer="",
+             force=True, hb=False, detail=None):
+    global PROG_DETAIL
+    if not PROG_ENABLED:
+        return
+    PROG[key] = {"state": state, "pct": pct, "stage": stage}
+    if detail is not None:
+        PROG_DETAIL = detail
+    prog_edit(job, header, footer, force=force)
+    if hb:
+        hook_hb("uploading" if key in ("video", "direct") and state == "active"
+                else "downloading")
+
+
+def prog_done(job, key):
+    prog_set(job, key, "done", "", 100, detail="")
+
+
+def prog_error(job, key, stage=""):
+    prog_set(job, key, "error", stage, None, detail="")
+
+
+def prog_mark_active_error():
+    marked = False
+    for key, _e, _l in PROG_DEFS:
+        st = PROG.get(key) or _prog_waiting()
+        if st.get("state") == "active":
+            PROG[key] = {"state": "error", "pct": None, "stage": st.get("stage") or ""}
+            marked = True
+    if not marked and (PROG.get("video") or {}).get("state") == "waiting":
+        PROG["video"] = {"state": "error", "pct": None, "stage": ""}
+
+
+def edit_progress(chat_id, msg_id, title, stage, done, total, speed, peers=None,
+                  key="video", approx_total=False):
+    """Real transfer progress on the film line (+ detail line).
+    Legacy full-message render only when 4-line progress is off
+    (file->link). total=0 means unknown: stage text, no fake %."""
+    pct = (done * 100 / total) if total > 0 else None
     rem = max(0, total - done) if total > 0 else 0
     eta_sec = (rem / speed) if (speed > 0 and rem > 0) else 0
-    bar = progress_bar(pct)
-
+    if PROG_ENABLED:
+        job = {"chat_id": chat_id, "msg_id": msg_id}
+        total_txt = (("~" if approx_total else "") + human_size(total)) if total else "نامشخص"
+        detail = (f"📦 <code>{human_size(done)} / {total_txt}</code> • "
+                  f"⚡ <code>{human_size(speed)}/s</code> • "
+                  f"⏳ <code>{human_size(rem) if total else 'نامشخص'}</code> • "
+                  f"⏱ <code>{fmt_time(eta_sec) if speed > 0 and total else '--:--:--'}</code>")
+        if peers is not None:
+            detail += f" • 👥 <code>{peers}</code>"
+        stage_clean = stage.replace("...", "").replace("…", "").strip()
+        prog_set(job, key, "active", stage_clean, pct, detail=detail, force=False)
+        return
+    bar = progress_bar(pct or 0)
     lines = [
         f"<b>{stage}</b>",
         f"📄 <code>{title[:80]}</code>",
-        f"<code>[{bar}] {pct:.1f}%</code>",
+        f"<code>[{bar}] {(pct or 0):.1f}%</code>",
         f"📦 حجم کل: <code>{human_size(total) if total else 'نامشخص'}</code>",
         f"⬇️ انجام‌شده: <code>{human_size(done)}</code>",
         f"⏳ باقی‌مانده: <code>{human_size(rem) if total else 'نامشخص'}</code>",
@@ -143,22 +320,28 @@ def edit_progress(chat_id, msg_id, title, stage, done, total, speed, peers=None)
     ]
     if peers is not None:
         lines.append(f"👥 همتاها (Peers): <code>{peers}</code>")
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
+            json={
+                "chat_id": chat_id,
+                "message_id": msg_id,
+                "parse_mode": "HTML",
+                "text": "\n".join(lines),
+                "reply_markup": {"inline_keyboard": [[{"text": "❌ لغو", "callback_data": f"cancel:{JOB_ID}", "style": "danger"}]]},
+            },
+            timeout=15,
+        )
+    except Exception:
+        pass
 
-    requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
-        json={
-            "chat_id": chat_id,
-            "message_id": msg_id,
-            "parse_mode": "HTML",
-            "text": "\n".join(lines),
-            "reply_markup": {"inline_keyboard": [[{"text": "❌ لغو", "callback_data": f"cancel:{JOB_ID}", "style": "danger"}]]},
-        },
-        timeout=15,
-    )
 
-
-def send_stage(job, text):
-    """Simple emoji stage message (replaces the progress message)."""
+def send_stage(job, text, key=None, stage=None):
+    """Stage transition on the same progress message. With key/stage
+    it moves that output's line; without, legacy stage message."""
+    if PROG_ENABLED and key:
+        prog_set(job, key, "active", stage or "", None, detail="", hb=True)
+        return
     try:
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
@@ -172,7 +355,7 @@ def send_stage(job, text):
         )
     except Exception:
         pass
-    hook("/hook/hb", {"status": "downloading"})
+    hook_hb("downloading")
 
 
 def notify(job, text):
@@ -324,18 +507,20 @@ def download_with_ytdlp(job, cookies_text):
                 except Exception:
                     return 0.0
             dl = _f(parts[1]) if len(parts) > 1 else 0
-            tot = (_f(parts[2]) or _f(parts[3])) if len(parts) > 3 else 0
+            exact = _f(parts[2]) if len(parts) > 2 else 0
+            tot = exact or (_f(parts[3]) if len(parts) > 3 else 0)
             sp = _f(parts[4]) if len(parts) > 4 else 0
             now = time.time()
             if now - last_hb >= 15:
-                r = hook("/hook/hb", {"status": "downloading"})
+                r = hook_hb("downloading")
                 if r.get("stop"):
                     p.kill()
                     sys.exit(0)
                 last_hb = now
             if now - last_ui >= 4:
                 edit_progress(job["chat_id"], job["msg_id"], job["title"],
-                              "🎬 در حال دانلود ویدیو...", dl, tot, sp)
+                              "در حال دانلود ویدیو", dl, tot, sp,
+                              approx_total=not exact)
                 last_ui = now
         elif line.startswith("ERROR:"):
             last_err = line
@@ -998,26 +1183,24 @@ def _ffmpeg_stream(job, spec, out_dir):
             cmd += ["-headers", hdr]
         cmd += ["-i", spec["audio_url"], "-map", "0:v?", "-map", "1:a?"]
     cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc", str(out)]
+    prog_set(job, "video", "active", "📡 در حال دانلود استریم", None, detail="", hb=True)
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, bufsize=1, errors="replace")
     last_ui, last_hb = 0.0, 0.0
     for raw in p.stdout:
         line = raw.strip()
-        if line.startswith("out_time_ms=") and dur:
-            try:
-                done_sec = int(line.split("=", 1)[1]) / 1e6
-            except Exception:
-                continue
+        if line.startswith("out_time_ms="):
             now = time.time()
             if now - last_hb >= 15:
-                if hook("/hook/hb", {"status": "downloading"}).get("stop"):
+                if hook_hb("downloading").get("stop"):
                     p.kill()
                     sys.exit(0)
                 last_hb = now
-            if now - last_ui >= 4:
-                pct = min(99.0, done_sec * 100 / dur)
-                edit_progress(job["chat_id"], job["msg_id"], job["title"],
-                              "📡 در حال دانلود استریم...", pct, 100, 0)
+            # Real % only when the stream duration is known.
+            pct = parse_ffmpeg_progress(line, dur) if dur else None
+            if pct is not None and now - last_ui >= 4:
+                prog_set(job, "video", "active", "📡 در حال دانلود استریم",
+                         min(99.0, pct), detail="", force=False)
                 last_ui = now
     if p.wait() != 0 or not out.exists() or out.stat().st_size == 0:
         raise RuntimeError("دانلود استریم ناموفق بود؛ لینک ممکن است منقضی شده باشد. "
@@ -1038,8 +1221,31 @@ def _direct_stream_download(job, spec):
         for k, v in headers.items():
             cmd.append(f"--header={k}: {v}")
         cmd.append(spec["url"])
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3000, errors="replace")
-        if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        total = int(spec.get("size") or 0)
+        prog_set(job, "video", "active", "📡 در حال دانلود فایل استریم", None,
+                 detail="", hb=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        t0, last_ui, last_hb = time.time(), 0.0, 0.0
+        while proc.poll() is None:
+            if time.time() - t0 > 3000:
+                proc.kill()
+                raise RuntimeError("دانلود فایل استریم ناموفق بود؛ لینک را دوباره با /stream بفرستید.")
+            now = time.time()
+            if now - last_hb >= 15:
+                if hook_hb("downloading").get("stop"):
+                    proc.kill()
+                    sys.exit(0)
+                last_hb = now
+            if now - last_ui >= 4:
+                done = out.stat().st_size if out.exists() else 0
+                speed = done / max(1.0, now - t0)
+                # Real % only when the captured size is known.
+                edit_progress(job["chat_id"], job["msg_id"], job["title"],
+                              "📡 در حال دانلود فایل استریم", done, total, speed)
+                last_ui = now
+            time.sleep(1)
+        if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
             raise RuntimeError("دانلود فایل استریم ناموفق بود؛ لینک را دوباره با /stream بفرستید.")
         return [out]
     return _ffmpeg_stream(job, spec, out_dir)  # hls / dash / mux
@@ -1229,7 +1435,7 @@ async def run_tolink(job, store_chat, link_hours):
                 posted = sum(1 for x in out if x)
                 edit_progress(job["chat_id"], job["msg_id"], final_name,
                               f"📥 دریافت موازی از تلگرام (تکه‌های آماده: {posted}/{n})...", done, total, sp)
-                hook("/hook/hb", {"status": "downloading"})
+                hook_hb("downloading")
                 last_ui[0] = now
 
         fast_ok = False
@@ -1257,7 +1463,7 @@ async def run_tolink(job, store_chat, link_hours):
             sp = done_b / max(1.0, time.time() - t1)
             edit_progress(job["chat_id"], job["msg_id"], final_name,
                           f"🧩 در حال تکمیل ساخت لینک ({posted}/{n} تکه)...", done_b, size, sp)
-            hook("/hook/hb", {"status": "uploading"})
+            hook_hb("uploading")
             await asyncio.sleep(3)
 
         await asyncio.gather(*futures.values())
@@ -1395,14 +1601,14 @@ def download_direct_requests(job, aria_err=""):
                         done += len(chunk)
                         now = time.time()
                         if now - last_hb >= 15:
-                            if hook("/hook/hb", {"status": "downloading"}).get("stop"):
+                            if hook_hb("downloading").get("stop"):
                                 sys.exit(0)
                             last_hb = now
                         if now - last_ui >= 4:
                             speed = done / max(1.0, now - t0)
                             edit_progress(job["chat_id"], job["msg_id"],
                                           job.get("custom_name") or job["title"],
-                                          "⬇️ در حال دانلود لینک مستقیم...", done, total, speed, None)
+                                          "⬇️ در حال دانلود لینک مستقیم", done, total, speed, None)
                             last_ui = now
                 if done > 0:
                     return [out]
@@ -1466,7 +1672,7 @@ def download_with_aria2(job, cfg):
 
             now = time.time()
             if now - last_hb >= 15:
-                r = hook("/hook/hb", {"status": "downloading"})
+                r = hook_hb("downloading")
                 if r.get("stop"):
                     sys.exit(0)
                 last_hb = now
@@ -1477,7 +1683,12 @@ def download_with_aria2(job, cfg):
                 speed = float(st.get("downloadSpeed") or 0)
                 peers = int(st.get("connections") or 0) if KIND == "tr" else None
                 name = job.get("custom_name") or ((st.get("bittorrent") or {}).get("info") or {}).get("name") or job["title"]
-                stage = "🧲 در حال دانلود تورنت..." if KIND == "tr" else "⬇️ در حال دانلود لینک مستقیم..."
+                if KIND == "tr" and not total:
+                    stage = "🧲 در حال گرفتن اطلاعات تورنت"
+                elif KIND == "tr":
+                    stage = "🧲 در حال دانلود تورنت"
+                else:
+                    stage = "⬇️ در حال دانلود لینک مستقیم"
                 edit_progress(job["chat_id"], job["msg_id"], name, stage, done, total, speed, peers)
                 last_ui = now
 
@@ -1630,7 +1841,7 @@ def _draw_film_info_box(draw, box, info, dur):
                   fill=(255, 255, 255), anchor="rm")
 
 
-def make_contact_sheet(video_path: Path, info: dict, display_title: str):
+def make_contact_sheet(video_path: Path, info: dict, display_title: str, on_progress=None):
     """30-frame contact sheet, 5 cols x 6 rows, Full HD 1920 wide.
 
     Header: Carter's approved Janfada banner (preview-13) with a dynamic
@@ -1653,9 +1864,14 @@ def make_contact_sheet(video_path: Path, info: dict, display_title: str):
     shots_dir.mkdir(exist_ok=True)
     times = [(i + 0.5) * dur / count for i in range(count)]
     shot_paths = [shots_dir / f"s_{i:02d}.jpg" for i in range(count)]
+    # Real percentage: frames actually extracted / 30.
+    from concurrent.futures import as_completed as _as_completed
     with ThreadPoolExecutor(max_workers=6) as pool:
-        list(pool.map(lambda a: _extract_frame(video_path, a[0], a[1], tw, th),
-                      zip(times, shot_paths)))
+        futures = [pool.submit(_extract_frame, video_path, t, sp, tw, th)
+                   for t, sp in zip(times, shot_paths)]
+        for done_n, _fut in enumerate(_as_completed(futures), 1):
+            if on_progress:
+                on_progress(done_n * 100.0 / count)
 
     img = Image.new("RGB", (canvas_w, canvas_h), (11, 13, 22))
     img.paste(banner, (0, 0))
@@ -1797,7 +2013,7 @@ def auto_cover_images():
     return make_cover_images(raw)
 
 
-def make_teaser(video_path: Path, info: dict):
+def make_teaser(video_path: Path, info: dict, on_progress=None):
     """30s video teaser: 5 clips x 6s, hard cuts, original audio, <=854px wide.
     Each clip is a separate fast-seek (-ss before -i) input, so we decode only
     the 30s we need instead of decoding the whole film up to the last clip
@@ -1832,10 +2048,35 @@ def make_teaser(video_path: Path, info: dict):
                "-filter_complex", graph, "-map", "[v]", "-map", f"{n}:a"]
     cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, errors="replace")
-    if r.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-        raise RuntimeError("teaser failed: " + (r.stderr or "")[-300:])
+    # Real percentage: ffmpeg out_time / teaser length (clip*n).
+    total_sec = clip * n
+    proc = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                             "-progress", "pipe:1"] + cmd[1:],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, bufsize=1, errors="replace")
+    try:
+        for raw in proc.stdout:
+            pct = parse_ffmpeg_progress(raw.strip(), total_sec)
+            if pct is not None and on_progress:
+                on_progress(pct)
+        _out, err = proc.communicate(timeout=900)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise RuntimeError("teaser failed: timeout")
+    if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        raise RuntimeError("teaser failed: " + (err or "")[-300:])
     return out
+
+
+def parse_ffmpeg_progress(line, total_sec):
+    """ffmpeg -progress out_time_ms -> real percent, else None."""
+    if not line.startswith("out_time_ms=") or not total_sec:
+        return None
+    try:
+        done_sec = int(line.split("=", 1)[1]) / 1e6
+    except Exception:
+        return None
+    return max(0.0, min(100.0, done_sec * 100.0 / total_sec))
 
 
 def _asset_video(name):
@@ -2094,7 +2335,7 @@ def send_direct_link_message(chat_id, text, link, post=None, sleep=None, token=N
     return None, last_err
 
 
-def make_download_link(job, fpath: Path, store_chat, link_hours, diagnostics=None):
+def make_download_link(job, fpath: Path, store_chat, link_hours, diagnostics=None, on_progress=None):
     """Chunk-upload the finished film to the store channel and send a direct link.
     Returns {"direct_url", "direct_msg_id", "direct_msg_error"} for
     Janfada automation, else None."""
@@ -2112,8 +2353,14 @@ def make_download_link(job, fpath: Path, store_chat, link_hours, diagnostics=Non
                       "disable_content_type_detection": "true"},
                      {"document": (f"{i:04d}.bin", data, "application/octet-stream")})
         out[i] = (m["document"]["file_id"], m["message_id"], m["document"].get("file_size") or len(data))
+    # Real percentage: chunks actually uploaded / total chunks.
+    from concurrent.futures import as_completed as _as_completed
     with ThreadPoolExecutor(4) as pool:
-        list(pool.map(send_chunk, range(n)))
+        futures = [pool.submit(send_chunk, i) for i in range(n)]
+        for done_n, fut in enumerate(_as_completed(futures), 1):
+            fut.result()
+            if on_progress:
+                on_progress(done_n * 100.0 / n)
     with ThreadPoolExecutor(8) as gpool:
         paths = list(gpool.map(lambda c: bot_call("getFile", {"file_id": c[0]})["file_path"], out))
     hrs = int(link_hours)
@@ -2263,7 +2510,7 @@ def build_srt(segments_fa):
 
 
 def transcribe_and_translate(job, video_path: Path, info: dict):
-    send_stage(job, "🎙️ <b>در حال ساخت زیرنویس فارسی خودکار...</b>\n🔊 استخراج صدای فیلم")
+    send_stage(job, "", key="video", stage="🎙️ زیرنویس فارسی: استخراج صدای فیلم")
     audio = WORK / "sub_audio.mp3"
     r = subprocess.run(
         ["ffmpeg", "-y", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000",
@@ -2294,7 +2541,7 @@ def transcribe_and_translate(job, video_path: Path, info: dict):
         return [{"start": float(sg["start"]) + offset, "end": float(sg["end"]) + offset,
                  "text": sg["text"]} for sg in data.get("segments") or []]
 
-    send_stage(job, "🎙️ <b>در حال ساخت زیرنویس فارسی خودکار...</b>\n🧠 تشخیص گفتار انگلیسی")
+    send_stage(job, "", key="video", stage="🎙️ زیرنویس فارسی: تشخیص گفتار")
     segments = []
     with ThreadPoolExecutor(max_workers=3) as pool:
         for part in pool.map(one_chunk, list(enumerate(chunks))):
@@ -2303,7 +2550,7 @@ def transcribe_and_translate(job, video_path: Path, info: dict):
     if not segments:
         raise SubtitleError("no_speech")
 
-    send_stage(job, "🎙️ <b>در حال ساخت زیرنویس فارسی خودکار...</b>\n🌐 ترجمه به فارسی")
+    send_stage(job, "", key="video", stage="🎙️ زیرنویس فارسی: ترجمه")
     fa_texts = []
     for i in range(0, len(segments), 40):
         batch = [sg["text"] for sg in segments[i:i + 40]]
@@ -2323,7 +2570,7 @@ def burn_hardsub(job, video_path: Path, info: dict):
     srt_path = WORK / f"{video_path.stem}_fa.srt"
     srt_path.write_text(build_srt(segments_fa), encoding="utf-8")
 
-    send_stage(job, "🎙️ <b>در حال چسباندن زیرنویس فارسی روی فیلم...</b>")
+    send_stage(job, "", key="video", stage="🎙️ چسباندن زیرنویس فارسی روی فیلم")
     out = WORK / f"{video_path.stem}_hardsub.mp4"
     fonts_dir = "/usr/share/fonts/truetype/vazirmatn"
     vf = f"subtitles={ass_path.name}"
@@ -2341,6 +2588,7 @@ def burn_hardsub(job, video_path: Path, info: dict):
 
 # ---------------- Upload to Telegram ----------------
 async def upload_media(job, files, store_chat="", link_hours=24):
+    global PROG_TITLE
     app = Client("bot_session", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
     await app.start()
     rename_kb = InlineKeyboardMarkup(
@@ -2350,6 +2598,13 @@ async def upload_media(job, files, store_chat="", link_hours=24):
     main_file = max(videos, key=lambda f: f.stat().st_size) if videos else (files[0] if files else None)
     outputs = None  # Janfada automation: message ids of the 4 outputs
     diagnostics = []
+    # Retry of incomplete stages only: ready outputs are carried
+    # over (prev_outputs) and skipped, never rebuilt/resent.
+    prev_outputs = job.get("prev_outputs") or {}
+    only_outputs = (set(job["only_outputs"])
+                    if isinstance(job.get("only_outputs"), list) else None)
+    def want(key):
+        return only_outputs is None or key in only_outputs
     force_ext = (opts.get("force_ext") or "").lower()
     # Phase 2 auto-name is single-file only: a multi-file torrent keeps its
     # own filenames (manual name override still applies to the main file).
@@ -2396,18 +2651,36 @@ async def upload_media(job, files, store_chat="", link_hours=24):
 
                 # 🖼️ 30-frame contact sheet + default thumb
                 sheet_path, thumb_path = None, None
-                try:
-                    send_stage(job, "🖼️ <b>در حال ساخت تامبنیل ۳۰تایی...</b>")
-                    info["size"] = fpath.stat().st_size
-                    sheet_path, thumb_path = make_contact_sheet(fpath, info, display_name)
-                except Exception:
-                    sheet_path, thumb_path = None, None
+                if single and want("screenshot"):
+                    try:
+                        prog_set(job, "screenshot", "active",
+                                 "در حال ساخت فریم‌های تامبنیل ۳۰تایی", 0, detail="", hb=True)
+                        info["size"] = fpath.stat().st_size
+                        sheet_path, thumb_path = make_contact_sheet(
+                            fpath, info, display_name,
+                            on_progress=lambda pct: prog_set(
+                                job, "screenshot", "active",
+                                "در حال ساخت فریم‌های تامبنیل ۳۰تایی", pct,
+                                detail="", force=False))
+                        prog_set(job, "screenshot", "active",
+                                 "در حال چیدن شیت اسکرین‌شات", None, detail="")
+                    except Exception as e:
+                        sheet_path, thumb_path = None, None
+                        prog_error(job, "screenshot", "ساخت تامبنیل ناموفق بود")
+                        diagnostics.append(f"⚠️ ساخت اسکرین‌شات ناموفق بود: {str(e)[:150]}")
+                elif not single:
+                    # secondary file in a multi-file torrent: sheet as before
+                    try:
+                        info["size"] = fpath.stat().st_size
+                        sheet_path, thumb_path = make_contact_sheet(fpath, info, display_name)
+                    except Exception:
+                        sheet_path, thumb_path = None, None
 
                 # 🖼️ custom cover (pre-upload)
                 cover_path = None
                 if single and (job.get("cover_file_id") or opts.get("cover_mode") == "auto"):
                     try:
-                        send_stage(job, "🖼️ <b>در حال آماده‌سازی کاور فیلم...</b>")
+                        send_stage(job, "", key="video", stage="🖼️ در حال آماده‌سازی کاور فیلم")
                         if job.get("cover_file_id"):
                             cover_path, thumb_path = download_custom_cover(job["cover_file_id"])
                         else:
@@ -2418,18 +2691,29 @@ async def upload_media(job, files, store_chat="", link_hours=24):
 
                 # 🎞️ 15s teaser (failure must not lose the main film)
                 teaser_path = None
-                if single:
+                if single and want("teaser"):
                     try:
-                        send_stage(job, "🎞️ <b>در حال ساخت تیزر ۳۰ ثانیه‌ای...</b>")
-                        teaser_path = make_teaser(fpath, info)
-                    except Exception:
+                        prog_set(job, "teaser", "active",
+                                 "در حال ساخت تیزر ۳۰ ثانیه‌ای", 0, detail="", hb=True)
+                        teaser_path = make_teaser(
+                            fpath, info,
+                            on_progress=lambda pct: prog_set(
+                                job, "teaser", "active",
+                                "در حال ساخت تیزر ۳۰ ثانیه‌ای", pct,
+                                detail="", force=False))
+                        if not teaser_path:
+                            prog_error(job, "teaser", "فیلم برای تیزر خیلی کوتاه است")
+                            diagnostics.append("⚠️ تیزر ساخته نشد (فیلم خیلی کوتاه است).")
+                    except Exception as e:
                         teaser_path = None
+                        prog_error(job, "teaser", "ساخت تیزر ناموفق بود")
+                        diagnostics.append(f"⚠️ ساخت تیزر ناموفق بود: {str(e)[:150]}")
 
                 # 🎬 janfada intro + watermark + outro (default on)
                 if single and (opts.get("intro", True) or opts.get("outro", True)
                                or opts.get("watermark", True)):
                     try:
-                        send_stage(job, "🎬 <b>در حال افزودن اینترو، واترمارک و اوترو جانفدا...</b>")
+                        send_stage(job, "", key="video", stage="🎬 در حال افزودن اینترو، واترمارک و اوترو")
                         branded = None
                         if opts.get("watermark", True):
                             wm_film = watermark_spots(fpath, info, opts)
@@ -2463,21 +2747,41 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                     notify(job, msg)
                 fpath = rename_for_upload(fpath, custom_name, eff_force_ext)
                 display_name = fpath.stem
+                if single:
+                    PROG_TITLE = display_name
                 info["size"] = fpath.stat().st_size
                 cap_name = html.escape(display_name)
 
                 sheet_msg = None
                 if sheet_path and sheet_path.exists():
-                    sheet_msg = await app.send_photo(
-                        chat_id=job["chat_id"],
-                        photo=str(sheet_path),
-                        caption=(f"🖼️ <b>{cap_name}</b>\n"
-                                 f"⏱ {fmt_ts(info['duration'])} | 📐 {info['width']}x{info['height']} | "
-                                 f"📦 {human_size(info['size'])}"),
-                    )
+                    if single:
+                        prog_set(job, "screenshot", "active",
+                                 "در حال ارسال اسکرین‌شات", None, detail="", hb=True)
+                    try:
+                        sheet_msg = await app.send_photo(
+                            chat_id=job["chat_id"],
+                            photo=str(sheet_path),
+                            caption=(f"🖼️ <b>{cap_name}</b>\n"
+                                     f"⏱ {fmt_ts(info['duration'])} | 📐 {info['width']}x{info['height']} | "
+                                     f"📦 {human_size(info['size'])}"),
+                        )
+                    except Exception as e:
+                        sheet_msg = None
+                        if single:
+                            prog_error(job, "screenshot", "ارسال اسکرین‌شات ناموفق بود")
+                            diagnostics.append(f"⚠️ ارسال اسکرین‌شات ناموفق بود: {str(e)[:150]}")
+                    if single and sheet_msg:
+                        OUTPUTS_CURRENT.update({
+                            "screenshot_msg_id": getattr(sheet_msg, "id", None),
+                            "screenshot_file_id": getattr(getattr(sheet_msg, "photo", None), "file_id", None),
+                            "title": display_name,
+                        })
+                        prog_done(job, "screenshot")
 
                 teaser_msg = None
                 if teaser_path and teaser_path.exists():
+                    prog_set(job, "teaser", "active", "در حال ارسال تیزر", None,
+                             detail="", hb=True)
                     try:
                         tinfo = probe_video(teaser_path)
                         teaser_msg = await app.send_video(
@@ -2490,8 +2794,17 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                             thumb=str(thumb_path) if thumb_path and Path(thumb_path).exists() else None,
                             supports_streaming=True,
                         )
-                    except Exception:
-                        pass  # teaser is a bonus; never block the main film
+                    except Exception as e:
+                        teaser_msg = None
+                        prog_error(job, "teaser", "ارسال تیزر ناموفق بود")
+                        diagnostics.append(f"⚠️ ارسال تیزر ناموفق بود: {str(e)[:150]}")
+                    if teaser_msg:
+                        OUTPUTS_CURRENT.update({
+                            "teaser_msg_id": getattr(teaser_msg, "id", None),
+                            "teaser_file_id": getattr(getattr(teaser_msg, "video", None), "file_id", None),
+                            "title": display_name,
+                        })
+                        prog_done(job, "teaser")
 
                 t0 = time.time()
                 last_ui = [0.0]
@@ -2501,8 +2814,8 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                     if now - last_ui[0] >= 4:
                         sp = current / max(1.0, now - t0)
                         edit_progress(job["chat_id"], job["msg_id"], display_name,
-                                      "⬆️ در حال آپلود ویدیو در تلگرام...", current, total, sp)
-                        hook("/hook/hb", {"status": "uploading"})
+                                      "⬆️ در حال آپلود فیلم در تلگرام", current, total, sp)
+                        hook_hb("uploading")
                         last_ui[0] = now
 
                 send_kwargs = dict(
@@ -2524,21 +2837,56 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                             send_kwargs["video_cover"] = str(cover_path)
                     except (TypeError, ValueError):
                         pass
+                prog_set(job, "video", "active", "⬆️ در حال آپلود فیلم در تلگرام",
+                         0, detail="", hb=True)
                 video_msg = await app.send_video(**send_kwargs)
+                if single:
+                    OUTPUTS_CURRENT.update({
+                        "video_msg_id": getattr(video_msg, "id", None),
+                        "video_file_id": getattr(getattr(video_msg, "video", None), "file_id", None),
+                        "title": display_name,
+                    })
+                prog_done(job, "video")
 
                 if single:
                     direct_info = None
-                    try:
-                        send_stage(job, "🔗 <b>در حال ساخت لینک دانلود مستقیم...</b>")
-                        direct_info = make_download_link(job, fpath, store_chat, link_hours,
-                                                         diagnostics=diagnostics)
-                    except Exception:
-                        notify(job, "⚠️ ساخت لینک دانلود مستقیم ناموفق بود.")
+                    if want("direct"):
+                        try:
+                            prog_set(job, "direct", "active",
+                                     "در حال آپلود تکه‌های لینک مستقیم", 0,
+                                     detail="", hb=True)
+                            direct_info = make_download_link(
+                                job, fpath, store_chat, link_hours,
+                                diagnostics=diagnostics,
+                                on_progress=lambda pct: prog_set(
+                                    job, "direct", "active",
+                                    "در حال آپلود تکه‌های لینک مستقیم", pct,
+                                    detail="", force=False))
+                            if direct_info and direct_info.get("direct_url"):
+                                if direct_info.get("direct_msg_id"):
+                                    prog_done(job, "direct")
+                                else:
+                                    prog_set(job, "direct", "warn",
+                                             "لینک آماده‌ست؛ پیامش را ورکر می‌سازد",
+                                             None, detail="")
+                            else:
+                                prog_error(job, "direct", "ساخت لینک مستقیم ناموفق بود")
+                                diagnostics.append("⚠️ ساخت لینک دانلود مستقیم ناموفق بود.")
+                        except Exception as e:
+                            prog_error(job, "direct", "ساخت لینک مستقیم ناموفق بود")
+                            diagnostics.append(f"⚠️ ساخت لینک دانلود مستقیم ناموفق بود: {str(e)[:150]}")
+                            notify(job, "⚠️ ساخت لینک دانلود مستقیم ناموفق بود.")
+                    else:
+                        direct_info = {
+                            "direct_url": prev_outputs.get("direct_url"),
+                            "direct_msg_id": prev_outputs.get("direct_msg_id"),
+                            "direct_msg_error": prev_outputs.get("direct_msg_error"),
+                        }
                     outputs = {
-                        "screenshot_msg_id": getattr(sheet_msg, "id", None),
-                        "screenshot_file_id": getattr(getattr(sheet_msg, "photo", None), "file_id", None),
-                        "teaser_msg_id": getattr(teaser_msg, "id", None),
-                        "teaser_file_id": getattr(getattr(teaser_msg, "video", None), "file_id", None),
+                        "screenshot_msg_id": getattr(sheet_msg, "id", None) or prev_outputs.get("screenshot_msg_id"),
+                        "screenshot_file_id": getattr(getattr(sheet_msg, "photo", None), "file_id", None) or prev_outputs.get("screenshot_file_id"),
+                        "teaser_msg_id": getattr(teaser_msg, "id", None) or prev_outputs.get("teaser_msg_id"),
+                        "teaser_file_id": getattr(getattr(teaser_msg, "video", None), "file_id", None) or prev_outputs.get("teaser_file_id"),
                         "video_msg_id": getattr(video_msg, "id", None),
                         "video_file_id": getattr(getattr(video_msg, "video", None), "file_id", None),
                         "direct_url": (direct_info or {}).get("direct_url"),
@@ -2547,6 +2895,8 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                         "title": display_name,
                         "diagnostics": diagnostics,
                     }
+                    OUTPUTS_CURRENT.update(
+                        {k: v for k, v in outputs.items() if v not in (None, "")})
 
                 if srt_path and Path(srt_path).exists():
                     try:
@@ -2556,14 +2906,24 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                     except Exception:
                         pass
             elif ext in AUDIO_EXT:
+                for k in ("screenshot", "teaser", "direct"):
+                    PROG[k] = {"state": "na", "pct": None, "stage": ""}
+                prog_set(job, "video", "active", "⬆️ در حال ارسال صدا", None,
+                         detail="", hb=True)
                 fpath = rename_for_upload(fpath, custom_name, eff_force_ext)
                 await app.send_audio(chat_id=job["chat_id"], audio=str(fpath),
                                      caption=f"🎵 <b>{html.escape(fpath.stem)}</b>",
                                      reply_markup=rename_kb)
+                prog_done(job, "video")
             else:
+                for k in ("screenshot", "teaser", "direct"):
+                    PROG[k] = {"state": "na", "pct": None, "stage": ""}
+                prog_set(job, "video", "active", "⬆️ در حال ارسال فایل", None,
+                         detail="", hb=True)
                 fpath = rename_for_upload(fpath, custom_name, eff_force_ext)
                 await app.send_document(chat_id=job["chat_id"], document=str(fpath),
                                         caption=html.escape(fpath.name), reply_markup=rename_kb)
+                prog_done(job, "video")
     finally:
         await app.stop()
     return outputs
@@ -2583,17 +2943,27 @@ async def run_fixout(job, store_chat="", link_hours=24):
     app = Client("bot_session", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
     await app.start()
     try:
-        send_stage(job, "🔧 <b>در حال گرفتن فیلم ذخیره‌شده از تلگرام...</b>\n"
-                        "تورنت دوباره دانلود نمی‌شود؛ فقط همین خروجی ساخته می‌شود.")
+        prog_set(job, key, "active", "🔧 در حال گرفتن فیلم ذخیره‌شده از تلگرام",
+                 None, detail="تورنت دوباره دانلود نمی‌شود؛ فقط همین خروجی ساخته می‌شود.",
+                 hb=True)
         title = (job.get("title") or "film").replace("/", "_").replace("\\", "_")
         fname = title if title.lower().endswith(tuple(VIDEO_EXT)) else title + ".mp4"
         last_hb = [0.0]
 
+        last_ui = [0.0]
+
         async def prog(current, total):
             now = time.time()
+            if now - last_ui[0] >= 4:
+                last_ui[0] = now
+                pct = current * 100.0 / total if total else None
+                prog_set(job, key, "active",
+                         "🔧 در حال گرفتن فیلم ذخیره‌شده از تلگرام", pct,
+                         detail=f"📦 <code>{human_size(current)} / {human_size(total) if total else 'نامشخص'}</code>",
+                         force=False)
             if now - last_hb[0] >= 20:
                 last_hb[0] = now
-                hook("/hook/hb", {"status": "downloading"})
+                hook_hb("downloading")
 
         got = await app.download_media(fid, file_name=str(WORK / fname), progress=prog)
         if not got or not Path(got).exists() or Path(got).stat().st_size == 0:
@@ -2604,10 +2974,17 @@ async def run_fixout(job, store_chat="", link_hours=24):
         display_name = fpath.stem
         outputs = {"fix_key": key}
         if key == "screenshot":
-            send_stage(job, "🖼️ <b>در حال ساخت تامبنیل ۳۰تایی...</b>")
-            sheet_path, _thumb = make_contact_sheet(fpath, info, display_name)
+            prog_set(job, key, "active", "در حال ساخت فریم‌های تامبنیل ۳۰تایی",
+                     0, detail="", hb=True)
+            sheet_path, _thumb = make_contact_sheet(
+                fpath, info, display_name,
+                on_progress=lambda pct: prog_set(
+                    job, key, "active", "در حال ساخت فریم‌های تامبنیل ۳۰تایی",
+                    pct, detail="", force=False))
             if not sheet_path or not Path(sheet_path).exists():
                 raise RuntimeError("ساخت اسکرین‌شات از فیلم ذخیره‌شده ناموفق بود.")
+            prog_set(job, key, "active", "در حال ارسال اسکرین‌شات", None,
+                     detail="", hb=True)
             msg = await app.send_photo(
                 chat_id=job["chat_id"], photo=str(sheet_path),
                 caption=(f"🖼️ <b>{html.escape(display_name)}</b>\n"
@@ -2616,11 +2993,18 @@ async def run_fixout(job, store_chat="", link_hours=24):
             outputs["screenshot_msg_id"] = msg.id
             outputs["screenshot_file_id"] = getattr(getattr(msg, "photo", None), "file_id", None)
         elif key == "teaser":
-            send_stage(job, "🎞️ <b>در حال ساخت تیزر ۳۰ ثانیه‌ای...</b>")
-            teaser_path = make_teaser(fpath, info)
+            prog_set(job, key, "active", "در حال ساخت تیزر ۳۰ ثانیه‌ای",
+                     0, detail="", hb=True)
+            teaser_path = make_teaser(
+                fpath, info,
+                on_progress=lambda pct: prog_set(
+                    job, key, "active", "در حال ساخت تیزر ۳۰ ثانیه‌ای",
+                    pct, detail="", force=False))
             if not teaser_path or not Path(teaser_path).exists():
                 raise RuntimeError("ساخت تیزر از فیلم ذخیره‌شده ناموفق بود (فیلم شاید خیلی کوتاه است).")
             tinfo = probe_video(teaser_path)
+            prog_set(job, key, "active", "در حال ارسال تیزر", None,
+                     detail="", hb=True)
             msg = await app.send_video(
                 chat_id=job["chat_id"], video=str(teaser_path),
                 caption=f"🎞️ <b>تیزر {html.escape(display_name)}</b>",
@@ -2629,16 +3013,27 @@ async def run_fixout(job, store_chat="", link_hours=24):
             outputs["teaser_msg_id"] = msg.id
             outputs["teaser_file_id"] = getattr(getattr(msg, "video", None), "file_id", None)
         else:  # direct
-            send_stage(job, "🔗 <b>در حال ساخت لینک دانلود مستقیم...</b>")
+            prog_set(job, key, "active", "در حال آپلود تکه‌های لینک مستقیم",
+                     0, detail="", hb=True)
             diagnostics = []
-            direct_info = make_download_link(job, fpath, store_chat, link_hours,
-                                             diagnostics=diagnostics)
+            direct_info = make_download_link(
+                job, fpath, store_chat, link_hours, diagnostics=diagnostics,
+                on_progress=lambda pct: prog_set(
+                    job, key, "active", "در حال آپلود تکه‌های لینک مستقیم",
+                    pct, detail="", force=False))
             if not direct_info or not direct_info.get("direct_url"):
                 raise RuntimeError("ساخت لینک مستقیم ناموفق بود (کانال ذخیره‌سازی تنظیم نیست؟).")
             outputs["direct_url"] = direct_info.get("direct_url")
             outputs["direct_msg_id"] = direct_info.get("direct_msg_id")
             outputs["direct_msg_error"] = direct_info.get("direct_msg_error")
             outputs["diagnostics"] = diagnostics
+        OUTPUTS_CURRENT.update({k: v for k, v in outputs.items()
+                                if v not in (None, "") and k != "fix_key"})
+        if key == "direct" and outputs.get("direct_url") and not outputs.get("direct_msg_id"):
+            prog_set(job, key, "warn", "لینک آماده‌ست؛ پیامش را ورکر می‌سازد",
+                     None, detail="")
+        else:
+            prog_done(job, key)
         return outputs
     finally:
         await app.stop()
@@ -2650,6 +3045,7 @@ def main():
         return
     job, cfg = res["job"], res.get("cfg") or {}
     cookies = res.get("cookies") or ""
+    prog_reset(job)
 
     try:
         if KIND == "mprobe":
@@ -2669,6 +3065,11 @@ def main():
             # torrent/source download ever happens on this path.
             outputs = asyncio.run(run_fixout(job, res.get("store", ""), res.get("link_hours", 24)))
         else:
+            prog_set(job, "video", "active",
+                     {"tr": "🧲 در حال گرفتن اطلاعات تورنت",
+                      "st": "📡 در حال دانلود استریم",
+                      "dl": "⬇️ در حال دانلود لینک مستقیم"}.get(KIND, "در حال دانلود ویدیو"),
+                     None, detail="", hb=True)
             if KIND in ("yt", "tw"):
                 files = download_with_ytdlp(job, cookies)
             elif KIND == "st":
@@ -2678,28 +3079,59 @@ def main():
 
             if not files:
                 raise RuntimeError("هیچ فایلی دانلود نشد.")
+            prog_set(job, "video", "active",
+                     "دانلود تمام شد؛ در حال آماده‌سازی خروجی‌ها", None,
+                     detail="", hb=True)
             outputs = asyncio.run(upload_media(job, files, res.get("store", ""), res.get("link_hours", 24)))
-        requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
-            json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": "✅🎉 دانلود و آپلود با موفقیت انجام شد!"},
-            timeout=15,
-        )
+        if PROG_ENABLED:
+            # Final 4 lines stay on the same message; the worker
+            # then edits in the ready/retry buttons.
+            missing = [label for k, _e, label in PROG_DEFS
+                       if (PROG.get(k) or {}).get("state") in ("error", "waiting", "warn")]
+            header = ("✅🎉 <b>دانلود و آپلود با موفقیت انجام شد</b>" if not missing
+                      else "⚠️ <b>دانلود تمام شد، ولی یک خروجی ناقصه</b>")
+            footer = ("🔁 با دکمه‌های زیر فقط خروجی ناقص دوباره ساخته می‌شه."
+                      if missing else "")
+            prog_edit(job, header, footer, buttons=False, force=True)
+        else:
+            requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
+                json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": "✅🎉 دانلود و آپلود با موفقیت انجام شد!"},
+                timeout=15,
+            )
         done_body = ({"outputs": outputs, "chat_id": job["chat_id"], "kind": KIND,
+                      "msg_id": job.get("msg_id") or 0,
+                      "retry_for": job.get("retry_for") or "",
+                      "prog": {k: dict(v) for k, v in PROG.items()} if PROG_ENABLED else None,
                       "nb_url": job.get("nb_url") or "",
                       "film_key": job.get("film_key"),
-                      "meta": job.get("meta")} if outputs else {})
+                      "meta": job.get("meta")} if outputs else
+                     {"prog": {k: dict(v) for k, v in PROG.items()} if PROG_ENABLED else None,
+                      "retry_for": job.get("retry_for") or ""})
         if not hook("/hook/done", done_body):
             hook("/hook/done", done_body)  # one retry; worker dedupes by job id
     except Exception as e:
         msg = str(e)
         if msg.startswith("ERROR:") or "extractor" in msg.lower() or "yt-dlp" in msg.lower():
             msg = "دانلود ناموفق بود؛ سایت یا لینک پاسخ نداد. دوباره تلاش کنید."
-        requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
-            json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": f"❌ خطا:\n{msg[:300]}"},
-            timeout=15,
-        )
-        hook("/hook/fail", {"error": msg[:300]})
+        if PROG_ENABLED:
+            prog_mark_active_error()
+            prog_edit(job, "❌ <b>کار کامل نشد</b>",
+                      f"🔍 خطا: <code>{html.escape(msg[:300])}</code>\n"
+                      "🔁 دکمه‌های تلاش مجدد زیر همین پیام میان؛ فقط مرحله‌های ناقص دوباره انجام می‌شن.",
+                      buttons=False, force=True)
+        else:
+            requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
+                json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": f"❌ خطا:\n{msg[:300]}"},
+                timeout=15,
+            )
+        hook("/hook/fail", {
+            "error": msg[:300],
+            "retry_for": job.get("retry_for") or "",
+            "prog": {k: dict(v) for k, v in PROG.items()} if PROG_ENABLED else None,
+            "outputs": dict(OUTPUTS_CURRENT) if OUTPUTS_CURRENT else None,
+        })
     finally:
         shutil.rmtree(WORK, ignore_errors=True)
 

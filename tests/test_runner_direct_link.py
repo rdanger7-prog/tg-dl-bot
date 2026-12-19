@@ -137,12 +137,12 @@ def load_fixout(tmp):
         async def send_video(self, **kw):
             return FakeMsg()
 
-    def fake_make_download_link(job, fpath, store, hours, diagnostics=None):
+    def fake_make_download_link(job, fpath, store, hours, diagnostics=None, on_progress=None):
         calls["make_download_link"].append(str(fpath))
         return {"direct_url": "https://dl.example/x.mp4",
                 "direct_msg_id": 556, "direct_msg_error": None}
 
-    def fake_sheet(fpath, info, name):
+    def fake_sheet(fpath, info, name, on_progress=None):
         sheet = _Path(tmp) / "sheet.jpg"
         sheet.write_bytes(b"jpg")
         return sheet, None
@@ -151,7 +151,10 @@ def load_fixout(tmp):
         "Client": FakeClient, "API_ID": 1, "API_HASH": "h", "BOT_TOKEN": "t",
         "WORK": _Path(tmp), "VIDEO_EXT": {".mp4", ".mkv"}, "Path": _Path,
         "html": html_mod, "time": time_mod,
-        "send_stage": lambda job, text: None,
+        "send_stage": lambda job, text, **kw: None,
+        "prog_set": lambda *a, **kw: None,
+        "prog_done": lambda *a, **kw: None,
+        "OUTPUTS_CURRENT": {},
         "hook": lambda path, body: True,
         "probe_video": lambda p: {"duration": 60.0, "width": 1280, "height": 720},
         "fmt_ts": lambda s: "01:00", "human_size": lambda n: "1 MB",
@@ -196,6 +199,116 @@ class FixoutTests(unittest.TestCase):
                 asyncio.run(run_fixout({"chat_id": 1, "fix_key": "direct",
                                         "video_file_id": ""}))
             self.assertEqual(calls["download_media"], [])
+
+
+
+
+# ---- 4-line progress rendering + real-percentage hooks ----
+import html as _html
+import json as _json
+import math as _math
+import tempfile as _tempfile
+import urllib.parse as _urlparse
+from concurrent.futures import ThreadPoolExecutor as _TPE
+
+
+def load_prog():
+    tree = ast.parse(SRC.read_text(encoding="utf-8"))
+    wanted = {"_prog_waiting", "prog_reset", "prog_bar",
+              "render_progress_text", "parse_ffmpeg_progress"}
+    nodes = []
+    for n in tree.body:
+        if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "PROG_DEFS":
+            nodes.append(n)
+        elif isinstance(n, ast.FunctionDef) and n.name in wanted:
+            nodes.append(n)
+    ns = {"html": _html, "KIND": "tr", "PROG": {}, "PROG_ENABLED": False,
+          "PROG_TITLE": "", "PROG_DETAIL": "", "OUTPUTS_CURRENT": {}}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SRC), "exec"), ns)
+    return ns
+
+
+class ProgressRenderTests(unittest.TestCase):
+    def test_four_lines_all_states(self):
+        ns = load_prog()
+        state = ns["prog_reset"]({"kind": "tr", "title": "Film"})
+        text = ns["render_progress_text"](state, "Film", header="🕒 <b>در صف انتظار...</b>")
+        self.assertIn("📸 اسکرین‌شات: ⏳ در انتظار <code>[░░░░░░░░░░░░] 0%</code>", text)
+        self.assertIn("🎞 تیزر: ⏳ در انتظار", text)
+        self.assertIn("🎬 فیلم: ⏳ در انتظار", text)
+        self.assertIn("🔗 لینک مستقیم: ⏳ در انتظار", text)
+        state["video"] = {"state": "active", "pct": 42, "stage": "🧲 در حال دانلود تورنت"}
+        state["screenshot"] = {"state": "active", "pct": None, "stage": "در حال ارسال اسکرین‌شات"}
+        state["teaser"] = {"state": "done", "pct": 100, "stage": ""}
+        state["direct"] = {"state": "error", "pct": None, "stage": "ساخت لینک مستقیم ناموفق بود"}
+        text = ns["render_progress_text"](state, "Film")
+        self.assertIn("🎬 فیلم: 🔄 🧲 در حال دانلود تورنت <code>[█████░░░░░░░] 42%</code>", text)
+        shot = [l for l in text.splitlines() if "اسکرین‌شات" in l][0]
+        self.assertEqual(shot, "📸 اسکرین‌شات: 🔄 در حال ارسال اسکرین‌شات")  # no fake %
+        self.assertIn("🎞 تیزر: ✅ آماده <code>[████████████] 100%</code>", text)
+        self.assertIn("🔗 لینک مستقیم: ❌ خطا", text)
+
+    def test_prog_reset_prev_and_only_empty(self):
+        ns = load_prog()
+        prev = {"screenshot_msg_id": 11, "teaser_msg_id": 12,
+                "direct_url": "https://dl.example/x.mp4", "direct_msg_id": 409}
+        # only=[] -> rebuild none of screenshot/teaser/direct, film only
+        state = ns["prog_reset"]({"kind": "tr", "title": "F",
+                                  "prev_outputs": prev, "only_outputs": []})
+        self.assertEqual(state["screenshot"]["state"], "done")
+        self.assertEqual(state["teaser"]["state"], "done")
+        self.assertEqual(state["direct"]["state"], "done")
+        self.assertEqual(state["video"]["state"], "waiting")
+        # fixout: stored film line is done, target waiting
+        state = ns["prog_reset"]({"kind": "fixout", "fix_key": "teaser",
+                                  "title": "F", "prev_outputs": prev})
+        self.assertEqual(state["video"]["state"], "done")
+        self.assertEqual(state["teaser"]["state"], "done")  # prev ready wins
+
+    def test_ffmpeg_progress_parse(self):
+        ns = load_prog()
+        self.assertEqual(ns["parse_ffmpeg_progress"]("out_time_ms=15000000", 30), 50.0)
+        self.assertIsNone(ns["parse_ffmpeg_progress"]("frame=10", 30))
+        self.assertIsNone(ns["parse_ffmpeg_progress"]("out_time_ms=15000000", 0))
+
+
+class DirectLinkChunkProgressTests(unittest.TestCase):
+    def test_chunk_percentage_is_real(self):
+        tree = ast.parse(SRC.read_text(encoding="utf-8"))
+        fn = next(n for n in tree.body
+                  if isinstance(n, ast.FunctionDef) and n.name == "make_download_link")
+        seq = [0]
+
+        def fake_bot_call(method, data=None, files=None):
+            seq[0] += 1
+            if method == "sendDocument":
+                return {"document": {"file_id": f"F{seq[0]}", "file_size": 10},
+                        "message_id": 100 + seq[0]}
+            return {"file_path": f"path/{seq[0]}"}
+
+        ns = {
+            "math": _math, "CHUNK": 10, "Path": _Path, "ThreadPoolExecutor": _TPE,
+            "bot_call": fake_bot_call, "human_size": lambda n: f"{n} B",
+            "send_direct_link_message": lambda chat, text, link: (900, None),
+            "hook": lambda path, body: True,
+            "dl_sig": lambda mfid, exp: "sig", "b64url": lambda s: "b64",
+            "BASE": "https://dl.example", "NEVER_SEC": 4102444800,
+            "json": _json, "html": _html, "time": time_mod,
+            "urllib": type("U", (), {"parse": _urlparse}),
+        }
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SRC), "exec"), ns)
+        with _tempfile.TemporaryDirectory() as tmp:
+            fpath = _Path(tmp) / "film.mp4"
+            fpath.write_bytes(b"x" * 25)  # 3 chunks of 10
+            pcts = []
+            info = ns["make_download_link"](
+                {"chat_id": 777}, fpath, "-100999", 0,
+                on_progress=pcts.append)
+            self.assertEqual(len(pcts), 3)
+            self.assertAlmostEqual(pcts[0], 100 / 3)
+            self.assertEqual(pcts[-1], 100.0)
+            self.assertTrue(info["direct_url"].startswith("https://dl.example/dl/"))
+            self.assertEqual(info["direct_msg_id"], 900)
 
 
 if __name__ == "__main__":
