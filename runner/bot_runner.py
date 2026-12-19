@@ -2057,9 +2057,47 @@ def watermark_spots(video_path: Path, info: dict, opts: dict):
     return out
 
 
-def make_download_link(job, fpath: Path, store_chat, link_hours):
+def send_direct_link_message(chat_id, text, link, post=None, sleep=None, token=None):
+    """Send the direct-link message; return (message_id, error).
+
+    Checks Telegram's ok flag (an HTTP 200 with ok=false used to be
+    swallowed silently, leaving direct_msg_id=None and automation
+    stuck at its gate). Retries up to 3 attempts with a short pause,
+    honoring retry_after when Telegram sends one. On final failure
+    returns (None, error) so the caller can record the diagnostic;
+    direct_url still goes back and the worker self-heals the message.
+    """
+    post = post or requests.post
+    sleep = sleep or time.sleep
+    token = BOT_TOKEN if token is None else token
+    payload = {"chat_id": chat_id, "parse_mode": "HTML",
+               "link_preview_options": {"is_disabled": True},
+               "text": text,
+               "reply_markup": {"inline_keyboard": [[{"text": "⬇️ دانلود مستقیم", "url": link}]]}}
+    last_err = "unknown"
+    for attempt in range(3):
+        if attempt:
+            sleep(min(2 ** (attempt - 1), 5))
+        try:
+            resp = post(f"https://api.telegram.org/bot{token}/sendMessage",
+                        json=payload, timeout=15)
+            data = resp.json()
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"[:300]
+            continue
+        if data.get("ok") and (data.get("result") or {}).get("message_id"):
+            return data["result"]["message_id"], None
+        last_err = str(data.get("description") or f"HTTP {resp.status_code}")[:300]
+        retry_after = (data.get("parameters") or {}).get("retry_after")
+        if retry_after and attempt < 2:
+            sleep(min(int(retry_after), 30))
+    return None, last_err
+
+
+def make_download_link(job, fpath: Path, store_chat, link_hours, diagnostics=None):
     """Chunk-upload the finished film to the store channel and send a direct link.
-    Returns {"direct_url", "direct_msg_id"} for Janfada automation, else None."""
+    Returns {"direct_url", "direct_msg_id", "direct_msg_error"} for
+    Janfada automation, else None."""
     if not store_chat:
         return None
     size = fpath.stat().st_size
@@ -2090,25 +2128,26 @@ def make_download_link(job, fpath: Path, store_chat, link_hours):
     mfid = mres["document"]["file_id"]
     mpath = bot_call("getFile", {"file_id": mfid})["file_path"]
     link = f"{BASE}/dl/{exp}/{dl_sig(mfid, exp)}/{mfid}/{b64url(mpath)}/{urllib.parse.quote(fpath.name)}"
-    direct_msg_id = None
-    try:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            json={"chat_id": job["chat_id"], "parse_mode": "HTML",
-                  "link_preview_options": {"is_disabled": True},
-                  "text": (f"🔗 <b>لینک دانلود مستقیم فیلم آماده شد!</b>\n\n"
-                           f"📄 <code>{html.escape(fpath.name)}</code>\n"
-                           f"📦 حجم: <code>{human_size(size)}</code>\n"
-                           f"{exp_line}\n"
-                           f"<code>{link}</code>"),
-                  "reply_markup": {"inline_keyboard": [[{"text": "⬇️ دانلود مستقیم", "url": link}]]}},
-            timeout=15)
-        direct_msg_id = (resp.json().get("result") or {}).get("message_id")
-    except Exception:
-        pass
+    direct_msg_id, direct_msg_error = send_direct_link_message(
+        job["chat_id"],
+        (f"🔗 <b>لینک دانلود مستقیم فیلم آماده شد!</b>\n\n"
+         f"📄 <code>{html.escape(fpath.name)}</code>\n"
+         f"📦 حجم: <code>{human_size(size)}</code>\n"
+         f"{exp_line}\n"
+         f"<code>{link}</code>"),
+        link)
+    if direct_msg_error:
+        # Never swallow: record it so the failure is diagnosable, but
+        # still return direct_url -- the worker rebuilds the message.
+        msg = (f"⚠️ ارسال پیام لینک مستقیم ناموفق بود ({direct_msg_error})؛ "
+               "لینک مستقیم ساخته شده و ورکر پیامش را خودش می‌سازد.")
+        print(f"[direct-link] sendMessage failed: {direct_msg_error}", flush=True)
+        if diagnostics is not None:
+            diagnostics.append(msg)
     hook("/hook/link_done", {"chat": store_chat,
                              "ids": [c[1] for c in out] + [mres["message_id"]], "exp": exp})
-    return {"direct_url": link, "direct_msg_id": direct_msg_id}
+    return {"direct_url": link, "direct_msg_id": direct_msg_id,
+            "direct_msg_error": direct_msg_error}
 
 
 # ---------------- Auto Persian Hardsub (free Workers AI only) ----------------
@@ -2491,15 +2530,20 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                     direct_info = None
                     try:
                         send_stage(job, "🔗 <b>در حال ساخت لینک دانلود مستقیم...</b>")
-                        direct_info = make_download_link(job, fpath, store_chat, link_hours)
+                        direct_info = make_download_link(job, fpath, store_chat, link_hours,
+                                                         diagnostics=diagnostics)
                     except Exception:
                         notify(job, "⚠️ ساخت لینک دانلود مستقیم ناموفق بود.")
                     outputs = {
                         "screenshot_msg_id": getattr(sheet_msg, "id", None),
+                        "screenshot_file_id": getattr(getattr(sheet_msg, "photo", None), "file_id", None),
                         "teaser_msg_id": getattr(teaser_msg, "id", None),
+                        "teaser_file_id": getattr(getattr(teaser_msg, "video", None), "file_id", None),
                         "video_msg_id": getattr(video_msg, "id", None),
+                        "video_file_id": getattr(getattr(video_msg, "video", None), "file_id", None),
                         "direct_url": (direct_info or {}).get("direct_url"),
                         "direct_msg_id": (direct_info or {}).get("direct_msg_id"),
+                        "direct_msg_error": (direct_info or {}).get("direct_msg_error"),
                         "title": display_name,
                         "diagnostics": diagnostics,
                     }
@@ -2524,6 +2568,82 @@ async def upload_media(job, files, store_chat="", link_hours=24):
         await app.stop()
     return outputs
 
+async def run_fixout(job, store_chat="", link_hours=24):
+    """Rebuild ONE missing output from the stored film file_id.
+
+    No torrent/source download: the film is fetched back from
+    Telegram by file_id, only the requested output is produced
+    (screenshot sheet / teaser / direct link), the film itself is
+    never re-encoded. Returns a partial outputs dict to merge.
+    """
+    key = job.get("fix_key")
+    fid = job.get("video_file_id")
+    if key not in ("screenshot", "teaser", "direct") or not fid:
+        raise RuntimeError("جاب ساخت خروجی ناقص است (fix_key یا file_id فیلم نیست).")
+    app = Client("bot_session", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
+    await app.start()
+    try:
+        send_stage(job, "🔧 <b>در حال گرفتن فیلم ذخیره‌شده از تلگرام...</b>\n"
+                        "تورنت دوباره دانلود نمی‌شود؛ فقط همین خروجی ساخته می‌شود.")
+        title = (job.get("title") or "film").replace("/", "_").replace("\\", "_")
+        fname = title if title.lower().endswith(tuple(VIDEO_EXT)) else title + ".mp4"
+        last_hb = [0.0]
+
+        async def prog(current, total):
+            now = time.time()
+            if now - last_hb[0] >= 20:
+                last_hb[0] = now
+                hook("/hook/hb", {"status": "downloading"})
+
+        got = await app.download_media(fid, file_name=str(WORK / fname), progress=prog)
+        if not got or not Path(got).exists() or Path(got).stat().st_size == 0:
+            raise RuntimeError("گرفتن فیلم ذخیره‌شده از تلگرام ناموفق بود (file_id شاید منقضی شده باشد).")
+        fpath = Path(got)
+        info = probe_video(fpath)
+        info["size"] = fpath.stat().st_size
+        display_name = fpath.stem
+        outputs = {"fix_key": key}
+        if key == "screenshot":
+            send_stage(job, "🖼️ <b>در حال ساخت تامبنیل ۳۰تایی...</b>")
+            sheet_path, _thumb = make_contact_sheet(fpath, info, display_name)
+            if not sheet_path or not Path(sheet_path).exists():
+                raise RuntimeError("ساخت اسکرین‌شات از فیلم ذخیره‌شده ناموفق بود.")
+            msg = await app.send_photo(
+                chat_id=job["chat_id"], photo=str(sheet_path),
+                caption=(f"🖼️ <b>{html.escape(display_name)}</b>\n"
+                         f"⏱ {fmt_ts(info['duration'])} | 📐 {info['width']}x{info['height']} | "
+                         f"📦 {human_size(info['size'])}"))
+            outputs["screenshot_msg_id"] = msg.id
+            outputs["screenshot_file_id"] = getattr(getattr(msg, "photo", None), "file_id", None)
+        elif key == "teaser":
+            send_stage(job, "🎞️ <b>در حال ساخت تیزر ۳۰ ثانیه‌ای...</b>")
+            teaser_path = make_teaser(fpath, info)
+            if not teaser_path or not Path(teaser_path).exists():
+                raise RuntimeError("ساخت تیزر از فیلم ذخیره‌شده ناموفق بود (فیلم شاید خیلی کوتاه است).")
+            tinfo = probe_video(teaser_path)
+            msg = await app.send_video(
+                chat_id=job["chat_id"], video=str(teaser_path),
+                caption=f"🎞️ <b>تیزر {html.escape(display_name)}</b>",
+                duration=int(tinfo["duration"]), width=tinfo["width"],
+                height=tinfo["height"], supports_streaming=True)
+            outputs["teaser_msg_id"] = msg.id
+            outputs["teaser_file_id"] = getattr(getattr(msg, "video", None), "file_id", None)
+        else:  # direct
+            send_stage(job, "🔗 <b>در حال ساخت لینک دانلود مستقیم...</b>")
+            diagnostics = []
+            direct_info = make_download_link(job, fpath, store_chat, link_hours,
+                                             diagnostics=diagnostics)
+            if not direct_info or not direct_info.get("direct_url"):
+                raise RuntimeError("ساخت لینک مستقیم ناموفق بود (کانال ذخیره‌سازی تنظیم نیست؟).")
+            outputs["direct_url"] = direct_info.get("direct_url")
+            outputs["direct_msg_id"] = direct_info.get("direct_msg_id")
+            outputs["direct_msg_error"] = direct_info.get("direct_msg_error")
+            outputs["diagnostics"] = diagnostics
+        return outputs
+    finally:
+        await app.stop()
+
+
 def main():
     res = hook("/hook/start", {"run_id": RUN_ID})
     if not res or res.get("stop") or not res.get("job"):
@@ -2544,16 +2664,21 @@ def main():
             asyncio.run(run_tolink(job, res.get("store", ""), res.get("link_hours", 24)))
             return
 
-        if KIND in ("yt", "tw"):
-            files = download_with_ytdlp(job, cookies)
-        elif KIND == "st":
-            files = download_stream(job, cookies)
+        if KIND == "fixout":
+            # Rebuild one missing output from the stored film; no
+            # torrent/source download ever happens on this path.
+            outputs = asyncio.run(run_fixout(job, res.get("store", ""), res.get("link_hours", 24)))
         else:
-            files = download_with_aria2(job, cfg)
+            if KIND in ("yt", "tw"):
+                files = download_with_ytdlp(job, cookies)
+            elif KIND == "st":
+                files = download_stream(job, cookies)
+            else:
+                files = download_with_aria2(job, cfg)
 
-        if not files:
-            raise RuntimeError("هیچ فایلی دانلود نشد.")
-        outputs = asyncio.run(upload_media(job, files, res.get("store", ""), res.get("link_hours", 24)))
+            if not files:
+                raise RuntimeError("هیچ فایلی دانلود نشد.")
+            outputs = asyncio.run(upload_media(job, files, res.get("store", ""), res.get("link_hours", 24)))
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
             json={"chat_id": job["chat_id"], "message_id": job["msg_id"], "text": "✅🎉 دانلود و آپلود با موفقیت انجام شد!"},

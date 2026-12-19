@@ -183,6 +183,12 @@ export class BotDO {
         return;
       }
 
+      if (data.startsWith('out:')) {
+        const [, jobId, key] = data.split(':');
+        await this.handleOutputTap(cq, uid, jobId, key);
+        return;
+      }
+
       if (data.startsWith('stdl:')) {
         const [, pid, optIdx] = data.split(':');
         const p = this.probes.get(pid);
@@ -1328,9 +1334,11 @@ export class BotDO {
 
   // ==================== Job Queue & Auto-Cleanup ====================
   addJob({ kind, chat_id, msg_id, rid = 0, url = '', torrent_file_id = '', title = '', custom_name = '', cover_file_id = '', opts = {},
-    nb_url = '', film_key = null, meta = null, meta_status = '', meta_error = '', name_source = '', name_truncated = false, nb_pid = '' }) {
+    nb_url = '', film_key = null, meta = null, meta_status = '', meta_error = '', name_source = '', name_truncated = false, nb_pid = '',
+    fix_for = '', fix_key = '', video_file_id = '' }) {
     const j = {
       id: randomHex(6), kind, chat_id, msg_id, rid, url, torrent_file_id, cover_file_id,
+      fix_for: fix_for || '', fix_key: fix_key || '', video_file_id: video_file_id || '',
       opts: nb_url ? { ...opts, force_ext: opts.force_ext || '.mp4' } : opts,
       title: String(title || '').slice(0, 180), custom_name: String(custom_name || '').slice(0, 220),
       nb_url: nb_url || '', film_key: film_key || null, meta: meta || null,
@@ -1433,8 +1441,8 @@ export class BotDO {
       }
     }
 
-    const limits = { dl: this.cfg.dl.max, tr: this.cfg.tr.max, tolink: 3, yt: this.cfg.yt.max, tw: this.cfg.yt.max, st: this.cfg.yt.max };
-    for (const kind of ['dl', 'tr', 'tolink', 'yt', 'tw', 'st']) {
+    const limits = { dl: this.cfg.dl.max, tr: this.cfg.tr.max, tolink: 3, yt: this.cfg.yt.max, tw: this.cfg.yt.max, st: this.cfg.yt.max, fixout: 2 };
+    for (const kind of ['fixout', 'dl', 'tr', 'tolink', 'yt', 'tw', 'st']) {
       const mine = [...this.jobs.values()].filter((j) => j.kind === kind);
       let active = mine.filter((j) => ACTIVE.includes(j.status)).length;
       const queued = mine.filter((j) => j.status === 'queued').sort((a, b) => a.created - b.created);
@@ -1728,9 +1736,219 @@ export class BotDO {
       draft);
   }
 
+  // ---- Per-output buttons: resend a ready output, or rebuild only
+  // the missing one from the stored film (never re-download). ----
+  async sendDirectLinkMessage(rec) {
+    const o = rec.outputs || {};
+    return tg(this.env, 'sendMessage', {
+      chat_id: rec.chatId, parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true },
+      text: '🔗 <b>لینک دانلود مستقیم فیلم آماده شد!</b>\n\n' +
+        (o.title ? `📄 <code>${escHtml(o.title)}</code>\n\n` : '') +
+        `<code>${escHtml(o.direct_url)}</code>`,
+      reply_markup: { inline_keyboard: [[
+        { text: '⬇️ دانلود مستقیم', url: o.direct_url },
+      ]] },
+    }).catch((e) => ({ ok: false, description: String(e && e.message ? e.message : e) }));
+  }
+
+  // direct_url stored but its message never landed: rebuild the
+  // message, persist its id, continue. Idempotent.
+  async healDirectMessage(rec) {
+    rec.outputs = rec.outputs || {};
+    if (rec.outputs.direct_msg_id) return { ok: true, message_id: rec.outputs.direct_msg_id };
+    const r = await this.sendDirectLinkMessage(rec);
+    if (!r.ok || !r.result || !r.result.message_id) {
+      return { ok: false, error: r.description || 'خطای تلگرام' };
+    }
+    rec.outputs.direct_msg_id = r.result.message_id;
+    this.saveAuto(rec);
+    return { ok: true, message_id: r.result.message_id };
+  }
+
+  async resendOutput(rec, key) {
+    const o = rec.outputs || {};
+    const def = OUTPUT_DEFS.find((d) => d.key === key);
+    if (key === 'direct') return this.sendDirectLinkMessage(rec);
+    const caption = `${def.emoji} <b>${escHtml(o.title || '')}</b>`;
+    let r = null;
+    if (o[def.file]) {
+      r = key === 'screenshot'
+        ? await tg(this.env, 'sendPhoto', { chat_id: rec.chatId, photo: o[def.file], caption, parse_mode: 'HTML' })
+        : await tg(this.env, 'sendVideo', { chat_id: rec.chatId, video: o[def.file], caption, parse_mode: 'HTML', supports_streaming: true });
+      if (r.ok) return r;
+    }
+    if (o[def.msg]) {
+      const c = await tg(this.env, 'copyMessage', {
+        chat_id: rec.chatId, from_chat_id: rec.chatId, message_id: o[def.msg],
+      });
+      if (c.ok) return c;
+      return r && !r.ok ? r : c;
+    }
+    return r || { ok: false, description: 'خروجی ذخیره‌شده‌ای نیست' };
+  }
+
+  // Old records have video_msg_id but no file_id. Bot API has no
+  // getMessage; forwardMessage returns the full Message (with
+  // file_id). Forward to the store channel, extract, delete the copy.
+  async ensureVideoFileId(rec) {
+    const o = rec.outputs || {};
+    if (o.video_file_id) return { ok: true, file_id: o.video_file_id };
+    const store = Number(this.env.STORE_CHAT || 0);
+    if (!o.video_msg_id || !store) {
+      return { ok: false, error: 'file_id فیلم ذخیره نشده و کانال ذخیره‌سازی (STORE_CHAT) برای استخراج آن تنظیم نیست.' };
+    }
+    const fwd = await tg(this.env, 'forwardMessage', {
+      chat_id: store, from_chat_id: rec.chatId, message_id: o.video_msg_id,
+    });
+    const fid = fwd.ok && fwd.result
+      ? ((fwd.result.video && fwd.result.video.file_id) ||
+         (fwd.result.document && fwd.result.document.file_id) || '')
+      : '';
+    if (fwd.ok && fwd.result && fwd.result.message_id) {
+      await tg(this.env, 'deleteMessage', { chat_id: store, message_id: fwd.result.message_id }).catch(() => {});
+    }
+    if (!fid) {
+      return { ok: false, error: 'استخراج file_id فیلم از پیام ذخیره‌شده ناموفق بود: ' + (fwd.description || 'پیام فیلم پیدا نشد (شاید حذف شده باشد)') };
+    }
+    o.video_file_id = fid;
+    rec.outputs = o;
+    this.saveAuto(rec);
+    return { ok: true, file_id: fid };
+  }
+
+  findAutoByFixJob(fixJobId) {
+    for (const k of Object.keys(this.kv)) {
+      if (!k.startsWith('auto:')) continue;
+      const rec = this.getJSON(k, null);
+      if (rec && rec.fix && rec.fix.job_id === fixJobId) return rec;
+    }
+    return null;
+  }
+
+  outputsComplete(rec) {
+    const o = rec.outputs || {};
+    return !!(o.screenshot_msg_id && o.teaser_msg_id && o.video_msg_id &&
+      /^https:\/\//.test(o.direct_url || ''));
+  }
+
+  async finishFixOutput(job, outputs) {
+    const rec = (job.fix_for && this.loadAuto(job.fix_for)) || this.findAutoByFixJob(job.id);
+    if (!rec) return;
+    rec.outputs = rec.outputs || {};
+    for (const [k, v] of Object.entries(outputs || {})) {
+      if (v !== null && v !== undefined && v !== '') rec.outputs[k] = v;
+    }
+    if (rec.fix && rec.fix.job_id === job.id) rec.fix = null;
+    this.saveAuto(rec);
+    const def = OUTPUT_DEFS.find((d) => d.key === (job.fix_key || (outputs && outputs.fix_key)));
+    await tg(this.env, 'sendMessage', {
+      chat_id: rec.chatId, parse_mode: 'HTML',
+      text: `✅ <b>خروجی «${def ? def.label : ''}» جدا ساخته و ارسال شد</b> (بدون دانلود دوباره فیلم)\n` +
+        '📤 بقیه خروجی‌ها را هم جدا می‌توانی بگیری:',
+      reply_markup: { inline_keyboard: outputButtons(rec) },
+    }).catch(() => {});
+    if (rec.status !== 'done' && rec.status !== 'running' &&
+        rec.status !== 'awaiting_outputs' && this.outputsComplete(rec)) {
+      rec.status = 'pending'; this.saveAuto(rec);
+      this.state.waitUntil(this.runAutomation(rec).catch((e) => console.error('automation', e)));
+    }
+  }
+
+  async failFixOutput(job, error) {
+    const rec = (job.fix_for && this.loadAuto(job.fix_for)) || this.findAutoByFixJob(job.id);
+    if (!rec) return;
+    if (rec.fix && rec.fix.job_id === job.id) rec.fix = null;
+    this.saveAuto(rec);
+    const def = OUTPUT_DEFS.find((d) => d.key === job.fix_key);
+    await tg(this.env, 'sendMessage', {
+      chat_id: rec.chatId, parse_mode: 'HTML',
+      text: `⚠️ <b>ساخت دوباره خروجی «${def ? def.label : ''}» ناموفق بود</b> (فیلم دوباره دانلود نشد)\n` +
+        `🔍 خطا: <code>${escHtml(String(error || 'نامشخص').slice(0, 300))}</code>\n` +
+        '📤 می‌توانی دوباره همان دکمه را بزنی یا بقیه خروجی‌ها را جدا بگیری:',
+      reply_markup: { inline_keyboard: outputButtons(rec) },
+    }).catch(() => {});
+  }
+
+  async handleOutputTap(cq, uid, jobId, key) {
+    const answer = (text, alert = false) => tg(this.env, 'answerCallbackQuery', {
+      callback_query_id: cq.id, text, show_alert: alert,
+    });
+    if (!this.isAdmin(uid)) return answer('⛔ دسترسی ندارید.', true);
+    const rec = this.loadAuto(jobId);
+    if (!rec) return answer('رکورد این فیلم پیدا نشد.', true);
+    const def = OUTPUT_DEFS.find((d) => d.key === key);
+    if (!def) return answer('خروجی نامعتبر است.', true);
+    rec.outputs = rec.outputs || {};
+    const o = rec.outputs;
+    const state = outputState(rec, key);
+    const diag = async (text) => {
+      await answer('⚠️ ممکن نیست؛ تشخیص فرستاده شد', true);
+      await tg(this.env, 'sendMessage', {
+        chat_id: rec.chatId, parse_mode: 'HTML', text,
+        reply_markup: { inline_keyboard: outputButtons(rec) },
+      }).catch(() => {});
+    };
+
+    if (state === 'ready') {
+      const r = await this.resendOutput(rec, key);
+      if (r.ok) return answer(`${def.emoji} ${def.label} دوباره ارسال شد ✅`);
+      return diag(`⚠️ <b>ارسال دوباره «${def.label}» ناموفق بود:</b> <code>${escHtml(r.description || 'خطای تلگرام')}</code>\n` +
+        'پیام اصلی شاید حذف شده باشد؛ خروجی‌های دیگر سر جاشونن و فیلم دوباره دانلود نشد.');
+    }
+
+    if (state === 'healable') { // direct_url present, message missing
+      const healed = await this.healDirectMessage(rec);
+      if (!healed.ok) {
+        return diag('⚠️ <b>پیام لینک مستقیم نیست؛ ساخت خودکار پیام هم ناموفق بود:</b> ' +
+          `<code>${escHtml(healed.error)}</code>\nخود لینک مستقیم ذخیره شده و سالم است؛ فیلم دوباره دانلود نشد.`);
+      }
+      await answer('🔗 پیام لینک مستقیم ساخته و ارسال شد ✅');
+      if (rec.status !== 'done' && rec.status !== 'running' && rec.status !== 'awaiting_outputs') {
+        this.state.waitUntil(this.runAutomation(rec).catch((e) => console.error('automation', e)));
+      }
+      return;
+    }
+
+    // Missing output: rebuild only this one from the stored film.
+    if (key === 'video') {
+      return diag('⚠️ <b>فیلم ذخیره‌شده‌ای برای این جاب نیست</b> (نه پیام فیلم، نه file_id)؛ ' +
+        'خود فیلم بدون دانلود دوباره ساخته نمی‌شود و دانلود هم خودکار شروع نشد. ' +
+        'اگر فیلم را می‌خواهی، مگنت را دوباره بفرست. بقیه خروجی‌های آماده از دکمه‌های زیر قابل گرفتن‌اند.');
+    }
+    if (!o.video_msg_id && !o.video_file_id) {
+      return diag(`⚠️ <b>«${def.label}» نیست و فیلم ذخیره‌شده‌ای هم برای ساختنش نیست</b> ` +
+        '(نه پیام فیلم، نه file_id)؛ بدون دانلود دوباره ممکن نیست و دانلود هم خودکار شروع نشد. ' +
+        'اگر این خروجی را می‌خواهی، مگنت را دوباره بفرست.');
+    }
+    if (rec.fix && rec.fix.key === key && this.jobs.get(rec.fix.job_id)) {
+      return answer(`⏳ ساخت «${def.label}» در حال انجامه؛ دوباره لازم نیست بزنی.`);
+    }
+    const vf = await this.ensureVideoFileId(rec);
+    if (!vf.ok) {
+      return diag(`⚠️ <b>ساخت دوباره «${def.label}» ممکن نشد:</b> ${escHtml(vf.error)}\nفیلم دوباره دانلود نشد.`);
+    }
+    const statusMsg = await tg(this.env, 'sendMessage', {
+      chat_id: rec.chatId, parse_mode: 'HTML',
+      text: `🔧 <b>در حال ساخت دوباره «${def.label}»</b> از روی فیلم ذخیره‌شده...\n` +
+        'فیلم از تورنت دوباره دانلود نمی‌شود؛ فقط همین خروجی ساخته می‌شود.',
+    }).catch(() => null);
+    const j = this.addJob({
+      kind: 'fixout', chat_id: rec.chatId,
+      msg_id: statusMsg && statusMsg.result ? statusMsg.result.message_id : 0,
+      title: o.title || rec.jobId,
+      fix_for: rec.jobId, fix_key: key, video_file_id: vf.file_id,
+    });
+    rec.fix = { key, job_id: j.id, started: Date.now() };
+    this.saveAuto(rec);
+    await answer(`🔧 ساخت «${def.label}» شروع شد (بدون دانلود فیلم)`);
+    await this.tick();
+  }
+
   async runAutomation(rec) {
     const archiveChat = Number(this.env.ARCHIVE_CHAT || -1005612062492);
-    const o = rec.outputs || {};
+    rec.outputs = rec.outputs || {};
+    const o = rec.outputs;
     try {
       if (rec.status === 'done' || rec.status === 'awaiting_outputs') return rec;
       rec.status = 'running'; rec.error = ''; this.saveAuto(rec);
@@ -1738,7 +1956,22 @@ export class BotDO {
       if (!o.screenshot_msg_id) missing.push('اسکرین‌شات');
       if (!o.teaser_msg_id) missing.push('تیزر');
       if (!o.video_msg_id) missing.push('ویدیو');
-      if (!o.direct_msg_id || !/^https:\/\//.test(o.direct_url || '')) missing.push('لینک مستقیم');
+      // Self-heal: the runner's sendMessage for the direct-link message
+      // can fail silently while direct_url itself is valid and stored.
+      // Rebuild that message here (same format as the runner) so a
+      // retry rescues the stuck record instead of hitting the same
+      // gate forever. Idempotent: only when direct_msg_id is absent;
+      // archive posts / links already stored are never recreated.
+      if (!/^https:\/\//.test(o.direct_url || '')) {
+        missing.push('لینک مستقیم نیست');
+      } else if (!o.direct_msg_id) {
+        const healed = await this.healDirectMessage(rec);
+        if (!healed.ok) {
+          throw new Error('پیام لینک مستقیم نیست؛ ساخت خودکار پیام لینک مستقیم در ورکر هم ناموفق بود: ' +
+            healed.error +
+            (missing.length ? '؛ خروجی‌های ناقص دیگر: ' + missing.join('، ') : ''));
+        }
+      }
       if (missing.length) throw new Error('خروجی ناقص است: ' + missing.join('، '));
       if (!this.env.AUTO_KEY) throw new Error('AUTO_KEY روی ورکر دانلودر تنظیم نشده است.');
 
@@ -1815,7 +2048,9 @@ export class BotDO {
               ? 'هر ۴ خروجی و لینک‌ها آماده‌ان و پیش‌نمایش توی ربات پست‌ساز اومده، ولی اطلاعات NaughtyBlog به‌خاطر کپچای سایت خونده نشد؛ توی همون پیش‌نمایش دکمه‌ی «🔁 تلاش دوباره» هست 😈'
               : rec.nb_url
                 ? 'هر ۴ خروجی و لینک‌ها آماده‌ان و پیش‌نمایش توی ربات پست‌ساز اومده؛ اطلاعات NaughtyBlog هنوز در راهه و وقتی رسید خودش توی پیش‌نمایش می‌شینه 😈'
-                : 'هر ۴ خروجی به ترتیب توی کانال آرشیو ثبت شد، لینک‌ها با ربات اصلی ساخته شد و پیش‌نویس پست توی ربات پست‌ساز آماده‌ست؛ فقط کاور و اطلاعات فیلم مونده 😈'),
+                : 'هر ۴ خروجی به ترتیب توی کانال آرشیو ثبت شد، لینک‌ها با ربات اصلی ساخته شد و پیش‌نویس پست توی ربات پست‌ساز آماده‌ست؛ فقط کاور و اطلاعات فیلم مونده 😈') +
+          '\n\n📤 هر خروجی را جدا هم می‌توانی بگیری:',
+        reply_markup: { inline_keyboard: outputButtons(rec) },
       }).catch(() => {});
       return rec;
     } catch (e) {
@@ -1834,11 +2069,13 @@ export class BotDO {
         lines.push('🔗 لینک‌های ساخته‌شده:');
         for (const [k, v] of Object.entries(rec.links)) lines.push(`• ${k}: <code>${escHtml(v)}</code>`);
       }
+      lines.push('📤 هر خروجی را جدا هم می‌توانی بگیری یا فقط همان را دوباره بسازی (بدون دانلود فیلم):');
       await tg(this.env, 'sendMessage', {
         chat_id: rec.chatId, parse_mode: 'HTML', text: lines.join('\n'),
-        reply_markup: { inline_keyboard: [[
-          { text: '🔁 تلاش دوباره اتوماسیون', callback_data: 'auto_retry:' + rec.jobId, style: 'primary' },
-        ]] },
+        reply_markup: { inline_keyboard: [
+          [{ text: '🔁 تلاش دوباره اتوماسیون', callback_data: 'auto_retry:' + rec.jobId, style: 'primary' }],
+          ...outputButtons(rec),
+        ] },
       }).catch(() => {});
       return rec;
     }
@@ -1926,6 +2163,14 @@ export class BotDO {
 
     const j = this.jobs.get(id);
     if (!j) {
+      // Retried fix-output hook after the fix job was dropped.
+      const fixRec = this.findAutoByFixJob(id);
+      if (fixRec && (path === '/hook/done' || path === '/hook/fail')) {
+        const fakeJob = { id, fix_for: fixRec.jobId, fix_key: fixRec.fix.key };
+        if (path === '/hook/done') await this.finishFixOutput(fakeJob, d.outputs);
+        else await this.failFixOutput(fakeJob, d.error);
+        return json({ stop: true });
+      }
       if (path === '/hook/fail') {
         this.cleanupAwaitingAuto(id);
         return json({ stop: true });
@@ -1983,8 +2228,12 @@ export class BotDO {
       if (d.ids && d.exp && d.chat) {
         this.saveLink({ id: j.id, chat: String(d.chat), ids: d.ids, exp: Number(d.exp) * 1000 });
       }
-      this.dropJob(j.id);
-      await this.tick();
+      // Fix-output jobs must survive link_done: /hook/done still has
+      // to merge the rebuilt output into the automation record.
+      if (j.kind !== 'fixout') {
+        this.dropJob(j.id);
+        await this.tick();
+      }
       return json({ ok: true });
     }
     if (path === '/hook/done' || path === '/hook/fail') {
@@ -1992,7 +2241,10 @@ export class BotDO {
       this.dropJob(j.id);
       if (path === '/hook/fail') this.cleanupAwaitingAuto(j.id);
       await this.tick();
-      if (path === '/hook/done') {
+      if (jobCopy.kind === 'fixout') {
+        if (path === '/hook/done') await this.finishFixOutput(jobCopy, d.outputs);
+        else await this.failFixOutput(jobCopy, d.error);
+      } else if (path === '/hook/done') {
         try { this.maybeStartAutomation(jobCopy, d.outputs); }
         catch (e) { console.error('automation start', e); }
       }
@@ -2163,6 +2415,42 @@ function mimeFor(name) {
 }
 
 // ==================== Helpers ====================
+// Per-output buttons (pure; unit-tested). ready = resend stored
+// output; healable = direct_url stored, message missing (rebuild
+// message only); missing = rebuild that one output from stored film.
+export const OUTPUT_DEFS = [
+  { key: 'screenshot', emoji: '📸', label: 'اسکرین‌شات', msg: 'screenshot_msg_id', file: 'screenshot_file_id' },
+  { key: 'teaser', emoji: '🎞', label: 'تیزر', msg: 'teaser_msg_id', file: 'teaser_file_id' },
+  { key: 'video', emoji: '🎬', label: 'فیلم', msg: 'video_msg_id', file: 'video_file_id' },
+  { key: 'direct', emoji: '🔗', label: 'لینک مستقیم', msg: 'direct_msg_id', file: '' },
+];
+
+export function outputState(rec, key) {
+  const o = (rec && rec.outputs) || {};
+  if (key === 'direct') {
+    if (!/^https:\/\//.test(o.direct_url || '')) return 'missing';
+    return o.direct_msg_id ? 'ready' : 'healable';
+  }
+  const def = OUTPUT_DEFS.find((d) => d.key === key);
+  if (!def) return 'missing';
+  return (o[def.msg] || o[def.file]) ? 'ready' : 'missing';
+}
+
+export function outputButtons(rec) {
+  const btn = (def) => {
+    const st = outputState(rec, def.key);
+    const icon = st === 'ready' ? '✅' : st === 'healable' ? '⚠️' : '❌';
+    return {
+      text: `${icon} ${def.emoji} ${def.label}`,
+      callback_data: `out:${rec.jobId}:${def.key}`,
+      style: st === 'ready' ? 'success' : st === 'healable' ? 'primary' : 'danger',
+    };
+  };
+  return [
+    [btn(OUTPUT_DEFS[0]), btn(OUTPUT_DEFS[1])],
+    [btn(OUTPUT_DEFS[2]), btn(OUTPUT_DEFS[3])],
+  ];
+}
 // Phase 2 intake parser (pure; unit-tested). Finds magnet + NaughtyBlog
 // tokens anywhere in the message; an existing '| name' suffix is the
 // manual name override. Magnet/NB tokens stop at '|' so 'magnet | name'

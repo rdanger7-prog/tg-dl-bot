@@ -158,3 +158,308 @@ test('draft payload: plain magnet (no NB) unchanged', () => {
   assert.equal(d.meta_status, undefined);
   assert.equal(d.title, 'T');
 });
+
+// ---- Direct-link message self-heal (stuck record auto:bcde440bc2ac) ----
+// Runner sendMessage failed silently: direct_url stored, direct_msg_id
+// null, automation died at the missing-outputs gate on every retry.
+import { BotDO } from '../worker.js';
+
+function makeAutomation({ healOk = true, healDesc = 'Bad Request: message is too long' } = {}) {
+  const calls = { tg: [], main: [], post: [], saves: [], waitUntil: [], ticks: 0 };
+  let copySeq = 500;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const method = String(url).split('/').pop();
+    const body = JSON.parse(init.body);
+    calls.tg.push({ method, body });
+    const reply = (obj) => ({ ok: true, status: 200, json: async () => obj });
+    if (method === 'sendMessage' && body.reply_markup?.inline_keyboard?.[0]?.[0]?.url) {
+      return reply(healOk
+        ? { ok: true, result: { message_id: 900 } }
+        : { ok: false, description: healDesc });
+    }
+    if (method === 'getMe') return reply({ ok: true, result: { id: 42, username: 'dlbot' } });
+    if (method === 'getChatMember') return reply({ ok: true, result: { status: 'administrator', can_post_messages: true } });
+    if (method === 'copyMessage') return reply({ ok: true, result: { message_id: ++copySeq } });
+    if (method === 'forwardMessage') return reply({ ok: true, result: { message_id: 600, video: { file_id: 'VFID' } } });
+    if (method === 'sendMessage') return reply({ ok: true, result: { message_id: 800 } });
+    return reply({ ok: true, result: { message_id: 700 } });
+  };
+  const binding = (bucket, result) => ({
+    fetch: async (url, init) => {
+      bucket.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, status: 200, json: async () => result };
+    },
+  });
+  const bot = Object.create(BotDO.prototype);
+  bot.env = {
+    BOT_TOKEN: 'test', AUTO_KEY: 'k', ARCHIVE_CHAT: '-1005612062492',
+    ADMIN_ID: '777', STORE_CHAT: '-100999',
+    MAIN_BOT: binding(calls.main, { ok: true, links: { screenshot: 's', teaser: 't', video: 'v', direct: 'd' } }),
+    POST_BOT: binding(calls.post, { ok: true }),
+  };
+  bot.kv = {};
+  bot.admins = new Set();
+  bot.jobs = new Map();
+  bot.state = { waitUntil: (p) => calls.waitUntil.push(p) };
+  bot.tick = async () => { calls.ticks++; };
+  bot.saveJob = (j) => bot.jobs.set(j.id, j);
+  bot.dropJob = (id) => bot.jobs.delete(id);
+  bot.setJSON = (k, v) => { bot.kv[k] = JSON.stringify(v); calls.saves.push(JSON.parse(bot.kv[k])); };
+  const restore = () => { globalThis.fetch = realFetch; };
+  return { bot, calls, restore };
+}
+
+const stuckRec = () => ({
+  jobId: 'bcde440bc2ac', chatId: 777, kind: 'tr', status: 'error',
+  archive: {}, links: null, nb_url: NB, film_key: 'fk',
+  meta: { title: 'STUCK in a Desk Chair' }, meta_status: 'ok',
+  outputs: {
+    screenshot_msg_id: 11, teaser_msg_id: 12, video_msg_id: 13,
+    direct_url: 'https://dl.example/dl/4102444800/sig/mfid/path/film.mp4',
+    direct_msg_id: null, title: 'STUCK in a Desk Chair',
+  },
+});
+
+test('self-heal: direct_url without direct_msg_id -> message, archive x4, links, draft', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec();
+    await bot.runAutomation(rec);
+    assert.equal(rec.status, 'done');
+    assert.equal(rec.outputs.direct_msg_id, 900);
+    // healed id persisted before/within the run
+    assert.ok(calls.saves.some((s) => s.outputs?.direct_msg_id === 900));
+    const heal = calls.tg.find((c) => c.method === 'sendMessage' && c.body.reply_markup?.inline_keyboard?.[0]?.[0]?.url);
+    assert.equal(heal.body.chat_id, 777);
+    assert.equal(heal.body.parse_mode, 'HTML');
+    assert.equal(heal.body.link_preview_options.is_disabled, true);
+    assert.ok(heal.body.text.includes(`<code>${rec.outputs.direct_url}</code>`));
+    assert.equal(heal.body.reply_markup.inline_keyboard[0][0].text, '⬇️ دانلود مستقیم');
+    assert.equal(heal.body.reply_markup.inline_keyboard[0][0].url, rec.outputs.direct_url);
+    const copies = calls.tg.filter((c) => c.method === 'copyMessage');
+    assert.deepEqual(copies.map((c) => c.body.message_id), [11, 12, 13, 900]);
+    assert.deepEqual(copies.slice(0, 3).map((c) => c.body.caption), ['', '', '']);
+    assert.equal('caption' in copies[3].body, false);
+    assert.equal(calls.main.length, 1);
+    assert.equal(calls.main[0].body.direct_url, rec.outputs.direct_url);
+    assert.deepEqual(calls.main[0].body.archive_ids, { screenshot: 501, teaser: 502, video: 503 });
+    assert.equal(calls.post.length, 1);
+    assert.deepEqual(calls.post[0].body.links, { screenshot: 's', teaser: 't', video: 'v', direct: 'd' });
+    assert.equal(calls.post[0].body.metadata.title, 'STUCK in a Desk Chair');
+
+    // second retry is idempotent: done record, zero new calls
+    const before = JSON.stringify([calls.tg.length, calls.main.length, calls.post.length]);
+    await bot.runAutomation(rec);
+    assert.equal(JSON.stringify([calls.tg.length, calls.main.length, calls.post.length]), before);
+  } finally { restore(); }
+});
+
+test('self-heal idempotent: archive/links already stored are not recreated', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec();
+    rec.archive = { screenshot: 501, teaser: 502, video: 503, direct: 504 };
+    rec.links = { screenshot: 's', teaser: 't', video: 'v', direct: 'd' };
+    await bot.runAutomation(rec);
+    assert.equal(rec.status, 'done');
+    assert.equal(rec.outputs.direct_msg_id, 900);
+    assert.equal(calls.tg.filter((c) => c.method === 'copyMessage').length, 0);
+    assert.equal(calls.main.length, 0);
+    assert.equal(calls.post.length, 1);
+  } finally { restore(); }
+});
+
+test('self-heal failure: distinct diagnostic, not "خروجی ناقص"', async () => {
+  const { bot, calls, restore } = makeAutomation({ healOk: false });
+  try {
+    const rec = stuckRec();
+    await bot.runAutomation(rec);
+    assert.equal(rec.status, 'error');
+    assert.ok(rec.error.includes('پیام لینک مستقیم نیست'), rec.error);
+    assert.ok(rec.error.includes('message is too long'), rec.error);
+    assert.ok(!rec.error.includes('خروجی ناقص'), rec.error);
+    assert.equal(rec.outputs.direct_msg_id, null);
+    assert.equal(calls.tg.filter((c) => c.method === 'copyMessage').length, 0);
+    assert.equal(calls.main.length, 0);
+    assert.equal(calls.post.length, 0);
+    const note = calls.tg.find((c) => c.method === 'sendMessage' && c.body.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data);
+    assert.equal(note.body.reply_markup.inline_keyboard[0][0].callback_data, 'auto_retry:bcde440bc2ac');
+  } finally { restore(); }
+});
+
+test('no direct_url at all: "لینک مستقیم نیست", no heal attempt', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec();
+    rec.outputs.direct_url = null;
+    await bot.runAutomation(rec);
+    assert.equal(rec.status, 'error');
+    assert.ok(rec.error.includes('لینک مستقیم نیست'), rec.error);
+    assert.ok(!rec.error.includes('پیام لینک مستقیم نیست'), rec.error);
+    assert.equal(calls.tg.filter((c) => c.body.reply_markup?.inline_keyboard?.[0]?.[0]?.url).length, 0);
+  } finally { restore(); }
+});
+
+// ---- Per-output buttons ----
+import { outputButtons, outputState } from '../worker.js';
+const cq = { id: 'cq1' };
+
+test('output buttons: status icons + callback data', () => {
+  const rec = stuckRec();
+  assert.equal(outputState(rec, 'screenshot'), 'ready');
+  assert.equal(outputState(rec, 'direct'), 'healable');
+  const rows = outputButtons(rec);
+  assert.deepEqual(rows.flat().map((b) => b.text),
+    ['✅ 📸 اسکرین‌شات', '✅ 🎞 تیزر', '✅ 🎬 فیلم', '⚠️ 🔗 لینک مستقیم']);
+  assert.deepEqual(rows.flat().map((b) => b.callback_data),
+    ['out:bcde440bc2ac:screenshot', 'out:bcde440bc2ac:teaser',
+     'out:bcde440bc2ac:video', 'out:bcde440bc2ac:direct']);
+  rec.outputs.teaser_msg_id = null;
+  assert.equal(outputState(rec, 'teaser'), 'missing');
+  assert.equal(outputButtons(rec)[0][1].text, '❌ 🎞 تیزر');
+  rec.outputs.direct_url = null;
+  assert.equal(outputState(rec, 'direct'), 'missing');
+});
+
+test('ready outputs resend separately (file_id, copy fallback, direct)', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec();
+    rec.status = 'done';
+    rec.outputs.direct_msg_id = 409;
+    rec.outputs.screenshot_file_id = 'SFID';
+    rec.outputs.teaser_file_id = 'TFID';
+    // video: no file_id -> copyMessage from stored message 408-style id
+    bot.saveAuto(rec);
+    for (const key of ['screenshot', 'teaser', 'video', 'direct']) {
+      await bot.handleOutputTap(cq, '777', rec.jobId, key);
+    }
+    const methods = calls.tg.map((c) => c.method);
+    assert.ok(methods.includes('sendPhoto'));
+    assert.equal(calls.tg.find((c) => c.method === 'sendPhoto').body.photo, 'SFID');
+    assert.equal(calls.tg.find((c) => c.method === 'sendVideo').body.video, 'TFID');
+    const copy = calls.tg.find((c) => c.method === 'copyMessage');
+    assert.equal(copy.body.message_id, 13);
+    assert.equal(copy.body.chat_id, 777);
+    const directMsg = calls.tg.find((c) => c.method === 'sendMessage' &&
+      c.body.reply_markup?.inline_keyboard?.[0]?.[0]?.url);
+    assert.equal(directMsg.body.reply_markup.inline_keyboard[0][0].url, rec.outputs.direct_url);
+    assert.equal(bot.jobs.size, 0); // no download/fix job for ready outputs
+  } finally { restore(); }
+});
+
+test('stuck film rescue: direct tap heals message + automation completes', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec(); // screenshot 11, teaser 12, video 13 in this fixture
+    rec.outputs.screenshot_msg_id = 406;
+    rec.outputs.teaser_msg_id = 407;
+    rec.outputs.video_msg_id = 408;
+    bot.saveAuto(rec);
+    await bot.handleOutputTap(cq, '777', rec.jobId, 'direct');
+    assert.equal(bot.loadAuto(rec.jobId).outputs.direct_msg_id, 900);
+    assert.equal(calls.waitUntil.length, 1);
+    await calls.waitUntil[0];
+    const done = bot.loadAuto(rec.jobId);
+    assert.equal(done.status, 'done');
+    const copies = calls.tg.filter((c) => c.method === 'copyMessage');
+    assert.deepEqual(copies.map((c) => c.body.message_id), [406, 407, 408, 900]);
+    assert.equal(calls.main.length, 1);
+    assert.equal(calls.post.length, 1);
+    const success = calls.tg.filter((c) => c.method === 'sendMessage').pop();
+    assert.equal(success.body.reply_markup.inline_keyboard.flat().length, 4);
+  } finally { restore(); }
+});
+
+test('missing direct (no url): light fix job only, idempotent, merge completes', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec();
+    rec.outputs.direct_url = null;
+    rec.outputs.video_file_id = 'VFID';
+    bot.saveAuto(rec);
+    await bot.handleOutputTap(cq, '777', rec.jobId, 'direct');
+    assert.equal(bot.jobs.size, 1);
+    const job = [...bot.jobs.values()][0];
+    assert.equal(job.kind, 'fixout');
+    assert.equal(job.fix_key, 'direct');
+    assert.equal(job.fix_for, rec.jobId);
+    assert.equal(job.video_file_id, 'VFID');
+    assert.equal(job.url, ''); // no magnet/source re-download
+    // second tap while running: no duplicate job
+    await bot.handleOutputTap(cq, '777', rec.jobId, 'direct');
+    assert.equal(bot.jobs.size, 1);
+    // runner finishes: merge + automation resumes and completes
+    bot.dropJob(job.id);
+    await bot.finishFixOutput(job, {
+      fix_key: 'direct',
+      direct_url: 'https://dl.example/dl/4102444800/sig/mfid/path/film.mp4',
+      direct_msg_id: 901,
+    });
+    const merged = bot.loadAuto(rec.jobId);
+    assert.equal(merged.outputs.direct_msg_id, 901);
+    assert.equal(merged.fix, null);
+    await calls.waitUntil[calls.waitUntil.length - 1];
+    assert.equal(bot.loadAuto(rec.jobId).status, 'done');
+  } finally { restore(); }
+});
+
+test('missing screenshot, old record: file_id extracted via forward+delete, fix dispatched', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec();
+    rec.outputs.screenshot_msg_id = null;
+    rec.outputs.direct_msg_id = 409;
+    bot.saveAuto(rec);
+    await bot.handleOutputTap(cq, '777', rec.jobId, 'screenshot');
+    const fwd = calls.tg.find((c) => c.method === 'forwardMessage');
+    assert.equal(fwd.body.message_id, 13);
+    assert.ok(calls.tg.some((c) => c.method === 'deleteMessage' && c.body.message_id === 600));
+    assert.equal(bot.loadAuto(rec.jobId).outputs.video_file_id, 'VFID');
+    const job = [...bot.jobs.values()][0];
+    assert.equal(job.kind, 'fixout');
+    assert.equal(job.fix_key, 'screenshot');
+    assert.equal(job.video_file_id, 'VFID');
+  } finally { restore(); }
+});
+
+test('missing video / no stored film: diagnostic, never re-downloads', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec();
+    rec.outputs.video_msg_id = null;
+    rec.outputs.teaser_msg_id = null;
+    bot.saveAuto(rec);
+    await bot.handleOutputTap(cq, '777', rec.jobId, 'video');
+    await bot.handleOutputTap(cq, '777', rec.jobId, 'teaser');
+    assert.equal(bot.jobs.size, 0);
+    const diags = calls.tg.filter((c) => c.method === 'sendMessage' && c.body.text.includes('بدون دانلود دوباره'));
+    assert.equal(diags.length, 2);
+    assert.ok(diags[0].body.text.includes('مگنت'));
+    assert.equal(diags[0].body.reply_markup.inline_keyboard.flat().length, 4);
+  } finally { restore(); }
+});
+
+test('output tap is admin-only; fix failure clears state with diagnostic', async () => {
+  const { bot, calls, restore } = makeAutomation();
+  try {
+    const rec = stuckRec();
+    rec.outputs.direct_url = null;
+    rec.outputs.video_file_id = 'VFID';
+    bot.saveAuto(rec);
+    await bot.handleOutputTap(cq, '12345', rec.jobId, 'direct');
+    assert.equal(bot.jobs.size, 0);
+    const denied = calls.tg.find((c) => c.method === 'answerCallbackQuery');
+    assert.ok(denied.body.text.includes('دسترسی ندارید'));
+    await bot.handleOutputTap(cq, '777', rec.jobId, 'direct');
+    const job = [...bot.jobs.values()][0];
+    bot.dropJob(job.id);
+    await bot.failFixOutput(job, 'boom');
+    assert.equal(bot.loadAuto(rec.jobId).fix, null);
+    const note = calls.tg.filter((c) => c.method === 'sendMessage').pop();
+    assert.ok(note.body.text.includes('ناموفق بود'));
+    assert.ok(note.body.text.includes('boom'));
+    assert.equal(note.body.reply_markup.inline_keyboard.flat().length, 4);
+  } finally { restore(); }
+});
