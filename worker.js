@@ -649,7 +649,7 @@ export class BotDO {
     let nbLine = '';
     if (p.nb_url) {
       if (p.meta_status === 'extracting') {
-        nbLine = '🔎 <b>NaughtyBlog:</b> در حال خواندن اطلاعات فیلم… (اگه مسیر مستقیم جواب نده از مسیر دوم رانر خونده می‌شه، حدود یک دقیقه؛ می‌توانی همین حالا دانلود را شروع کنی)\n';
+        nbLine = '🔎 <b>NaughtyBlog:</b> در حال خواندن اطلاعات فیلم از مسیر رانر… حدود یک تا دو دقیقه؛ می‌توانی همین حالا دانلود را شروع کنی و اسم خودکار وقتی رسید روی پنل می‌نشیند.\n';
       } else if (p.meta_status === 'failed') {
         nbLine = `⚠️ <b>NaughtyBlog:</b> استخراج اطلاعات ناموفق بود${p.meta_error ? ` (<code>${escHtml(p.meta_error)}</code>)` : ''}؛ دانلود مگنت بدون اسم خودکار ادامه پیدا می‌کند و لینک NaughtyBlog برای پیش‌نویس نگه داشته می‌شود.\n`;
       } else if (p.meta_status === 'ok') {
@@ -724,6 +724,9 @@ export class BotDO {
     }
     if (p.cover_file_id || p.cover_mode === 'auto') {
       rows.push([{ text: '🗑️ حذف کاور', callback_data: `opt:${p.id}:coverdel`, style: 'danger' }]);
+    }
+    if (p.nb_url && p.meta_status === 'failed') {
+      rows.push([{ text: '🔁 تلاش دوباره خواندن NaughtyBlog', callback_data: `opt:${p.id}:nbretry`, style: 'primary' }]);
     }
     rows.push([{ text: '❌ لغو', callback_data: `opt:${p.id}:cancel`, style: 'danger' }]);
     return { inline_keyboard: rows };
@@ -803,6 +806,16 @@ export class BotDO {
       this.dropPending(pid);
       await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '❌ لغو شد' });
       await tg(this.env, 'editMessageText', { chat_id: chatId, message_id: msgId, text: '❌ دانلود لغو شد.' });
+      return;
+    }
+    if (action === 'nbretry' && p.nb_url) {
+      p.meta_status = 'extracting'; p.meta_error = '';
+      if (!p.nb_pid) p.nb_pid = p.id;
+      this.savePending(p);
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🔁 دوباره می‌خونمش…' });
+      await this.editOptPanel(p);
+      this.state.waitUntil(this.extractNbMeta(p.nb_pid, p.nb_url, true)
+        .catch((e) => console.error('nb extract retry', e)));
       return;
     }
     if (action === 'name') {
@@ -1537,24 +1550,24 @@ export class BotDO {
 
   // Phase 2 async metadata extraction (post-maker /internal/extract).
   // Never breaks the magnet flow: failure only marks the panel/job.
-  async extractNbMeta(pid, nbUrl) {
+  async extractNbMeta(pid, nbUrl, forceRetry = false) {
     let result = null;
     let error = '';
     try {
       if (!this.env.AUTO_KEY) throw new Error('AUTO_KEY روی ورکر دانلودر تنظیم نشده است.');
-      // Worker fast path can 403/429 on NaughtyBlog; post-maker then
-      // runs a GitHub-runner extraction (~1 min) and answers pending.
+      // Post-maker runs GitHub-runner extraction (~1-2 min, one
+      // automatic fresh-runner retry) and answers pending meanwhile.
       // Poll until meta lands; panel stays usable meanwhile and a
       // manual rename always wins (applyExtractResult).
-      for (let attempt = 0; attempt < 12; attempt++) {
+      for (let attempt = 0; attempt < 24; attempt++) {
         const res = await this.internalCall(
           this.env.POST_BOT,
           this.env.POST_BOT_URL || 'https://janfada-post-bot.r-danger7.workers.dev',
           '/internal/extract',
-          { nb_url: nbUrl },
+          { nb_url: nbUrl, retry: forceRetry && attempt === 0 },
           { timeoutMs: 30000 });
         if (res.pending) {
-          if (attempt === 11) {
+          if (attempt === 23) {
             throw new Error('استخراج رانر ناتی‌بلاگ بیش از حد طول کشید؛ '
               + (Array.isArray(res.diag) ? res.diag.join(' | ').slice(0, 300) : ''));
           }
