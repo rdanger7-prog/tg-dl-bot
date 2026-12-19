@@ -665,3 +665,369 @@ test('hook done with missing teaser: final progress message + retry buttons', as
     assert.ok(btns.some((b) => b.callback_data === `outall:${j.id}`));
   } finally { restore(); }
 });
+
+// ---- Phase 3: duplicate warning + daily download queue ----
+function makePhase3({ filmStatus = 'none', filmStatusError = false, extractRes = null } = {}) {
+  const { bot, calls, restore } = makeAutomation();
+  calls.postPaths = [];
+  calls.dispatches = [];
+  bot.env.POST_BOT = {
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body);
+      const path = new URL(url).pathname;
+      calls.post.push({ url, body });
+      calls.postPaths.push(path);
+      if (path === '/internal/film-status') {
+        if (filmStatusError) {
+          return { ok: false, status: 404, json: async () => ({ ok: false, error: 'not_found' }) };
+        }
+        const status = typeof filmStatus === 'function' ? filmStatus(body) : filmStatus;
+        return { ok: true, status: 200, json: async () => ({ ok: true, status }) };
+      }
+      if (path === '/internal/extract') {
+        return { ok: true, status: 200, json: async () => extractRes ||
+          ({ ok: true, pending: true, film_key: 'fk-extract', meta: null }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  };
+  bot.cfg = { dl: { max: 2, threads: 8 }, tr: { max: 3 }, yt: { max: 2 }, link_hours: 24 };
+  bot.links = new Map();
+  bot.probes = new Map();
+  bot.ticking = null;
+  bot.again = false;
+  bot.state = {
+    waitUntil: (p) => calls.waitUntil.push(p),
+    storage: { setAlarm: async () => {} },
+  };
+  bot.delKV = (k) => { delete bot.kv[k]; };
+  bot.setKV = (k, v) => { bot.kv[k] = v; };
+  bot.tick = BotDO.prototype.tick.bind(bot);
+  bot.dispatch = async (payload) => { calls.dispatches.push(payload); return { ok: true }; };
+  return { bot, calls, restore };
+}
+
+async function drainWaitUntil(calls) {
+  while (calls.waitUntil.length) {
+    const ps = calls.waitUntil.splice(0);
+    await Promise.all(ps);
+  }
+}
+
+async function nbPanel(bot, { filmKey = 'fk1', title = 'Film A' } = {}) {
+  return bot.createOptPanel({
+    uid: '777', chat_id: 777, kind: 'tr', url: MAGNET, title,
+    nb_url: NB, film_key: filmKey, meta_status: 'ok', meta: { title },
+  });
+}
+
+const lastPanelEdit = (calls) => calls.tg.filter((c) => c.method === 'editMessageText').pop();
+
+test('phase3 dup published: warning on panel, start blocked, continue resumes with options', async () => {
+  const { bot, calls, restore } = makePhase3({ filmStatus: 'published' });
+  try {
+    const p = await nbPanel(bot);
+    await drainWaitUntil(calls);
+    assert.deepEqual(calls.postPaths, ['/internal/film-status']);
+    assert.equal(calls.post[0].body.film_key, 'fk1');
+    const edit = lastPanelEdit(calls);
+    assert.ok(edit.body.text.includes('هشدار تکراری: این فیلم قبلاً منتشر شده'), edit.body.text);
+    const btns = edit.body.reply_markup.inline_keyboard.flat().map((b) => b.text);
+    assert.ok(btns.includes('⚠️ با این حال ادامه بده'));
+    assert.ok(!btns.includes('🚀 شروع دانلود'));
+    // Carter's own options on this panel must survive the confirm.
+    const pending = bot.getPending(p.id);
+    pending.watermark = false;
+    pending.intro = false;
+    bot.savePending(pending);
+    await bot.handleOptCallback(cq, '777', 777, 800, `opt:${p.id}:start`);
+    assert.equal(bot.jobs.size, 0); // download did NOT start
+    assert.ok(bot.getPending(p.id));
+    await bot.handleOptCallback(cq, '777', 777, 800, `opt:${p.id}:dupgo`);
+    assert.equal(bot.jobs.size, 1);
+    const job = [...bot.jobs.values()][0];
+    assert.equal(job.opts.watermark, false);
+    assert.equal(job.opts.intro, false);
+    assert.equal(job.dup_confirmed, true);
+    assert.equal(job.status, 'starting');
+    assert.deepEqual(calls.dispatches.map((d) => d.id), [job.id]);
+  } finally { restore(); }
+});
+
+test('phase3 dup queued: warning, cancel drops panel, no job', async () => {
+  const { bot, calls, restore } = makePhase3({ filmStatus: 'queued' });
+  try {
+    const p = await nbPanel(bot);
+    await drainWaitUntil(calls);
+    assert.ok(lastPanelEdit(calls).body.text.includes('توی صف انتشار/پیش‌نمایش پست‌سازه'));
+    await bot.handleOptCallback(cq, '777', 777, 800, `opt:${p.id}:start`);
+    assert.equal(bot.jobs.size, 0);
+    await bot.handleOptCallback(cq, '777', 777, 800, `opt:${p.id}:cancel`);
+    assert.equal(bot.getPending(p.id), null);
+    assert.equal(bot.jobs.size, 0);
+    assert.equal(calls.dispatches.length, 0);
+  } finally { restore(); }
+});
+
+test('phase3 dup none: checked line on panel, start proceeds', async () => {
+  const { bot, calls, restore } = makePhase3({ filmStatus: 'none' });
+  try {
+    const p = await nbPanel(bot);
+    await drainWaitUntil(calls);
+    assert.ok(lastPanelEdit(calls).body.text.includes('قبلاً منتشر نشده'));
+    await bot.handleOptCallback(cq, '777', 777, 800, `opt:${p.id}:start`);
+    assert.equal(bot.jobs.size, 1);
+    assert.equal([...bot.jobs.values()][0].status, 'starting');
+  } finally { restore(); }
+});
+
+test('phase3 dup endpoint error/invalid: diagnostic on panel, download not locked', async () => {
+  for (const opts of [{ filmStatusError: true }, { filmStatus: 'weird' }]) {
+    const { bot, calls, restore } = makePhase3(opts);
+    try {
+      const p = await nbPanel(bot);
+      await drainWaitUntil(calls);
+      const text = lastPanelEdit(calls).body.text;
+      assert.ok(text.includes('بررسی تکراری بودن ممکن نشد'), text);
+      assert.ok(text.includes('دانلود قفل نشد'), text);
+      await bot.handleOptCallback(cq, '777', 777, 800, `opt:${p.id}:start`);
+      assert.equal(bot.jobs.size, 1);
+      assert.equal([...bot.jobs.values()][0].dup_status, 'error');
+    } finally { restore(); }
+  }
+});
+
+test('phase3 dup gate at start: film_key fetched via extract, then status blocks', async () => {
+  const seen = [];
+  const { bot, calls, restore } = makePhase3({
+    filmStatus: (body) => { seen.push(body.film_key); return 'published'; },
+    extractRes: { ok: true, pending: true, film_key: 'fk-new', meta: null },
+  });
+  try {
+    const p = await bot.createOptPanel({
+      uid: '777', chat_id: 777, kind: 'tr', url: MAGNET, title: 'Film A',
+      nb_url: NB, film_key: null, meta_status: 'extracting',
+    });
+    await bot.handleOptCallback(cq, '777', 777, 800, `opt:${p.id}:start`);
+    assert.deepEqual(calls.postPaths, ['/internal/extract', '/internal/film-status']);
+    assert.deepEqual(seen, ['fk-new']);
+    assert.equal(bot.jobs.size, 0);
+    await bot.handleOptCallback(cq, '777', 777, 800, `opt:${p.id}:dupgo`);
+    const job = [...bot.jobs.values()][0];
+    assert.equal(job.film_key, 'fk-new');
+  } finally { restore(); }
+});
+
+test('phase3 dup local: same film_key already downloading warns even if endpoint says none', async () => {
+  const { bot, calls, restore } = makePhase3({ filmStatus: 'none' });
+  try {
+    const j1 = bot.addJob({
+      kind: 'tr', chat_id: 777, msg_id: 1001, url: MAGNET, title: 'Film A',
+      nb_url: NB, film_key: 'fk1', meta_status: 'ok',
+    });
+    j1.status = 'downloading';
+    bot.saveJob(j1);
+    bot.precreateAuto(j1);
+    const p = await nbPanel(bot);
+    await drainWaitUntil(calls);
+    assert.ok(lastPanelEdit(calls).body.text.includes('همین فیلم الان توی دانلودر'));
+    await bot.handleOptCallback(cq, '777', 777, 800, `opt:${p.id}:start`);
+    assert.equal(bot.jobs.size, 1); // only the first film
+  } finally { restore(); }
+});
+
+test('phase3 early film_key (pending extract) triggers panel duplicate warning', async () => {
+  const { bot, calls, restore } = makePhase3({ filmStatus: 'queued' });
+  try {
+    const p = await bot.createOptPanel({
+      uid: '777', chat_id: 777, kind: 'tr', url: MAGNET, title: 'Film A',
+      nb_url: NB, film_key: null, meta_status: 'extracting',
+    });
+    await bot.applyFilmKeyEarly(p.id, 'fk1');
+    const pending = bot.getPending(p.id);
+    assert.equal(pending.film_key, 'fk1');
+    assert.equal(pending.dup_status, 'queued');
+    assert.ok(lastPanelEdit(calls).body.text.includes('هشدار تکراری'));
+  } finally { restore(); }
+});
+
+async function addNbJob(bot, title, filmKey, msgId, opts = {}) {
+  const j = bot.addJob({
+    kind: 'tr', chat_id: 777, msg_id: msgId, url: MAGNET, title,
+    custom_name: `${title}.mp4`, nb_url: NB, film_key: filmKey,
+    meta: { title }, meta_status: 'ok',
+    opts: { subtitle: false, cover_mode: 'auto', intro: true, outro: true, watermark: true, wm_pos: 'tl', ...opts },
+  });
+  bot.precreateAuto(j);
+  await bot.updateQueuedMsg(j);
+  return j;
+}
+
+const hookReq = (id, body) => ({
+  headers: { get: () => 'k' },
+  json: async () => ({ id, ...body }),
+});
+const doneOutputs = (title) => ({
+  screenshot_msg_id: 11, teaser_msg_id: 12, video_msg_id: 13,
+  direct_url: 'https://dl.example/dl/4102444800/sig/mfid/path/film.mp4',
+  direct_msg_id: 14, title,
+});
+
+test('phase3 queue: two films one-by-one, نفر ۱ message, options kept, draft order = queue order', async () => {
+  const { bot, calls, restore } = makePhase3();
+  try {
+    bot.env.RUNNER_KEY = 'k';
+    const j1 = await addNbJob(bot, 'Film1', 'fk1', 1001);
+    const j2 = await addNbJob(bot, 'Film2', 'fk2', 1002,
+      { watermark: false, intro: false, wm_pos: 'br' });
+    await bot.tick();
+    assert.equal(bot.jobs.get(j1.id).status, 'starting');
+    assert.equal(bot.jobs.get(j2.id).status, 'queued');
+    assert.deepEqual(calls.dispatches.map((d) => d.id), [j1.id]);
+    const qEdit = calls.tg.filter((c) => c.method === 'editMessageText' && c.body.message_id === 1002).pop();
+    assert.ok(qEdit.body.text.includes('در صف دانلود، نفر ۱'), qEdit.body.text);
+    assert.ok(qEdit.body.text.includes('Film1'));
+    assert.ok(qEdit.body.text.includes('📸 اسکرین‌شات: ⏳ در انتظار')); // 4 lines kept
+    const qBtns = qEdit.body.reply_markup.inline_keyboard.flat();
+    assert.ok(qBtns.some((b) => b.callback_data === `cancel:${j2.id}`));
+    assert.ok(qBtns.some((b) => b.callback_data === 'dlqueue'));
+
+    // First download finishes: second must wait for automation
+    // (archive -> links -> draft), then start by itself.
+    await bot.handleRunnerHook(hookReq(j1.id, { outputs: doneOutputs('Film1') }), '/hook/done');
+    assert.equal(bot.jobs.get(j2.id).status, 'queued');
+    assert.equal(calls.dispatches.length, 1);
+    await drainWaitUntil(calls);
+    assert.equal(bot.loadAuto(j1.id).status, 'done');
+    assert.equal(bot.jobs.get(j2.id).status, 'starting');
+    assert.deepEqual(calls.dispatches.map((d) => d.id), [j1.id, j2.id]);
+    const j2job = bot.jobs.get(j2.id);
+    assert.equal(j2job.opts.watermark, false);
+    assert.equal(j2job.opts.intro, false);
+    assert.equal(j2job.opts.wm_pos, 'br');
+    assert.equal(j2job.custom_name, 'Film2.mp4');
+    const startEdit = calls.tg.filter((c) => c.method === 'editMessageText' && c.body.message_id === 1002).pop();
+    assert.ok(startEdit.body.text.includes('در حال آماده‌سازی سرور گیت‌هاب'), startEdit.body.text);
+
+    await bot.handleRunnerHook(hookReq(j2.id, { outputs: doneOutputs('Film2') }), '/hook/done');
+    await drainWaitUntil(calls);
+    const drafts = calls.post.filter((c) => c.url.endsWith('/internal/draft'));
+    assert.deepEqual(drafts.map((d) => d.body.job_id), [j1.id, j2.id]);
+    assert.equal(bot.loadAuto(j2.id).status, 'done');
+  } finally { restore(); }
+});
+
+test('phase3 queue: cancel queued film, next position refreshes to نفر ۱', async () => {
+  const { bot, calls, restore } = makePhase3();
+  try {
+    const j1 = await addNbJob(bot, 'Film1', 'fk1', 1001);
+    const j2 = await addNbJob(bot, 'Film2', 'fk2', 1002);
+    const j3 = await addNbJob(bot, 'Film3', 'fk3', 1003);
+    await bot.tick();
+    assert.equal(bot.jobs.get(j3.id).queue_pos_shown, 2);
+    await bot.handleUpdate({
+      callback_query: {
+        id: 'cq9', from: { id: 777 },
+        message: { chat: { id: 777 }, message_id: 1002 },
+        data: `cancel:${j2.id}`,
+      },
+    });
+    assert.equal(bot.jobs.get(j2.id), undefined);
+    assert.equal(bot.jobs.get(j1.id).status, 'starting');
+    assert.equal(bot.jobs.get(j3.id).status, 'queued');
+    assert.equal(bot.jobs.get(j3.id).queue_pos_shown, 1);
+    const edit = calls.tg.filter((c) => c.method === 'editMessageText' && c.body.message_id === 1003).pop();
+    assert.ok(edit.body.text.includes('در صف دانلود، نفر ۱'), edit.body.text);
+  } finally { restore(); }
+});
+
+test('phase3 queue: first film final error releases queue, second starts itself', async () => {
+  const { bot, calls, restore } = makePhase3();
+  try {
+    bot.env.RUNNER_KEY = 'k';
+    const j1 = await addNbJob(bot, 'Film1', 'fk1', 1001);
+    const j2 = await addNbJob(bot, 'Film2', 'fk2', 1002);
+    await bot.tick();
+    await bot.handleRunnerHook(hookReq(j1.id, { error: 'torrent dead' }), '/hook/fail');
+    await drainWaitUntil(calls);
+    assert.equal(bot.loadAuto(j1.id).status, 'error');
+    assert.equal(bot.jobs.get(j2.id).status, 'starting');
+    assert.deepEqual(calls.dispatches.map((d) => d.id), [j1.id, j2.id]);
+  } finally { restore(); }
+});
+
+test('phase3 queue: dispatch failure of head promotes next film, queue not locked', async () => {
+  const { bot, calls, restore } = makePhase3();
+  try {
+    let n = 0;
+    bot.dispatch = async (payload) => {
+      calls.dispatches.push(payload);
+      return ++n === 1 ? { ok: false, error: 'gh down' } : { ok: true };
+    };
+    const j1 = await addNbJob(bot, 'Film1', 'fk1', 1001);
+    const j2 = await addNbJob(bot, 'Film2', 'fk2', 1002);
+    await bot.tick();
+    await drainWaitUntil(calls);
+    assert.equal(bot.jobs.get(j1.id), undefined);
+    assert.equal(bot.loadAuto(j1.id).status, 'error');
+    assert.equal(bot.jobs.get(j2.id).status, 'starting');
+  } finally { restore(); }
+});
+
+test('phase3 queue status: active + waiting listed, dlqueue button answers', async () => {
+  const { bot, calls, restore } = makePhase3();
+  try {
+    const j1 = await addNbJob(bot, 'Film1', 'fk1', 1001);
+    await addNbJob(bot, 'Film2', 'fk2', 1002);
+    await bot.tick();
+    const text = bot.queueStatusText();
+    assert.ok(text.includes('وضعیت صف دانلود'));
+    assert.ok(text.includes('Film1'));
+    assert.ok(text.includes('Film2 — نفر ۱'));
+    await bot.handleUpdate({
+      callback_query: {
+        id: 'cq10', from: { id: 777 },
+        message: { chat: { id: 777 }, message_id: 1002 },
+        data: 'dlqueue',
+      },
+    });
+    const sent = calls.tg.filter((c) => c.method === 'sendMessage').pop();
+    assert.ok(sent.body.text.includes('وضعیت صف دانلود'));
+    assert.equal(bot.jobs.get(j1.id).status, 'starting');
+  } finally { restore(); }
+});
+
+test('phase3 queue scope: plain magnet keeps old limits, NB films still serialize', async () => {
+  const { bot, calls, restore } = makePhase3();
+  try {
+    const plain = bot.addJob({ kind: 'tr', chat_id: 777, msg_id: 1000, url: MAGNET, title: 'Plain' });
+    bot.precreateAuto(plain);
+    const j1 = await addNbJob(bot, 'Film1', 'fk1', 1001);
+    const j2 = await addNbJob(bot, 'Film2', 'fk2', 1002);
+    await bot.tick();
+    assert.equal(bot.jobs.get(plain.id).status, 'starting');
+    assert.equal(bot.jobs.get(j1.id).status, 'starting');
+    assert.equal(bot.jobs.get(j2.id).status, 'queued');
+  } finally { restore(); }
+});
+
+test('phase3 queue: link_done drop still occupies queue until automation settles', async () => {
+  const { bot, calls, restore } = makePhase3();
+  try {
+    bot.env.RUNNER_KEY = 'k';
+    const j1 = await addNbJob(bot, 'Film1', 'fk1', 1001);
+    const j2 = await addNbJob(bot, 'Film2', 'fk2', 1002);
+    await bot.tick();
+    // Simulate a long download: automation record timestamp is old.
+    const rec = bot.loadAuto(j1.id);
+    rec.updated = Date.now() - 60 * 60 * 1000;
+    bot.kv[bot.autoKey(j1.id)] = JSON.stringify(rec);
+    await bot.handleRunnerHook(hookReq(j1.id, {}), '/hook/link_done');
+    assert.equal(bot.jobs.get(j1.id), undefined);
+    assert.equal(bot.jobs.get(j2.id).status, 'queued'); // not dispatched early
+    assert.equal(calls.dispatches.length, 1);
+    await bot.handleRunnerHook(hookReq(j1.id, { outputs: doneOutputs('Film1') }), '/hook/done');
+    await drainWaitUntil(calls);
+    assert.equal(bot.jobs.get(j2.id).status, 'starting');
+  } finally { restore(); }
+});

@@ -104,6 +104,7 @@ export class BotDO {
         commands: [
           { command: 'start', description: '🚀 شروع' },
           { command: 'stream', description: '📡 دانلود استریم' },
+          { command: 'queue', description: '📋 وضعیت صف دانلود' },
           { command: 'admin', description: '⚙️ پنل مدیریت' },
         ],
       });
@@ -154,6 +155,18 @@ export class BotDO {
 
       if (!this.isAllowed(uid)) {
         return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '⛔ دسترسی ندارید.', show_alert: true });
+      }
+
+      if (data === 'dlqueue') {
+        if (!this.isAdmin(uid)) {
+          return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '⛔ فقط ادمین دسترسی دارد.', show_alert: true });
+        }
+        await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '📋 وضعیت صف دانلود' });
+        await tg(this.env, 'sendMessage', {
+          chat_id: chatId, parse_mode: 'HTML', text: this.queueStatusText(),
+          reply_markup: { inline_keyboard: [[{ text: '🔄 تازه‌سازی وضعیت صف', callback_data: 'dlqueue', style: 'primary' }]] },
+        });
+        return;
       }
 
       if (data.startsWith('cancel:')) {
@@ -332,7 +345,7 @@ export class BotDO {
           '🧲 <b>تورنت:</b>\n' +
           '• لینک مگنت (<code>magnet:?...</code>) یا فایل <code>.torrent</code> بفرستید.\n\n' +
           (this.isAdmin(uid)
-            ? '🤖 <b>اتوماسیون جانفدا:</b>\n• لینک NaughtyBlog + مگنت رو با هم توی <b>یه پیام</b> بفرست؛ اسم فیلم خودکار می‌شه و دانلود که تموم شد، پیش‌نمایش کامل با کاور و اطلاعات و هر چهار لینک خودش توی ربات پست‌ساز میاد.\n\n'
+            ? '🤖 <b>اتوماسیون جانفدا:</b>\n• لینک NaughtyBlog + مگنت رو با هم توی <b>یه پیام</b> بفرست؛ اسم فیلم خودکار می‌شه و دانلود که تموم شد، پیش‌نمایش کامل با کاور و اطلاعات و هر چهار لینک خودش توی ربات پست‌ساز میاد.\n• چند فیلم پشت سر هم بفرست و هرکدوم رو شروع کن؛ یکی‌یکی به ترتیب دانلود می‌شن و بقیه توی صف می‌مونن. وضعیت صف: /queue\n\n'
             : '') +
           '🔗 <b>تبدیل فایل به لینک مستقیم:</b>\n' +
           `• هر فایلی (تا ۲ گیگابایت) بفرستید تا لینک مستقیم (${expStr}) بگیرید.\n\n` +
@@ -352,6 +365,18 @@ export class BotDO {
         return;
       }
       await this.startStreamProbe(uid, chatId, sUrl, nameS.join('|').trim());
+      return;
+    }
+
+    if (text === '/queue') {
+      if (!this.isAdmin(uid)) {
+        await tg(this.env, 'sendMessage', { chat_id: chatId, text: '⛔ فقط ادمین‌ها به وضعیت صف دانلود دسترسی دارند.' });
+        return;
+      }
+      await tg(this.env, 'sendMessage', {
+        chat_id: chatId, parse_mode: 'HTML', text: this.queueStatusText(),
+        reply_markup: { inline_keyboard: [[{ text: '🔄 تازه‌سازی وضعیت صف', callback_data: 'dlqueue', style: 'primary' }]] },
+      });
       return;
     }
 
@@ -691,6 +716,7 @@ export class BotDO {
       if (p.name_source === 'manual' && p.custom_name) {
         nbLine += '✏️ اسم دستی تو روی اسم خودکار NaughtyBlog اولویت دارد.\n';
       }
+      nbLine += this.dupPanelLine(p);
     }
     return (
       `🎛️ <b>گزینه‌های دانلود</b> — ${kindLabel}\n` +
@@ -711,8 +737,11 @@ export class BotDO {
   }
 
   optPanelKeyboard(p) {
+    const dupWarn = this.dupWarning(p) && !p.dup_confirmed;
     const rows = [
-      [{ text: '🚀 شروع دانلود', callback_data: `opt:${p.id}:start`, style: 'success' }],
+      dupWarn
+        ? [{ text: '⚠️ با این حال ادامه بده', callback_data: `opt:${p.id}:dupgo`, style: 'danger' }]
+        : [{ text: '🚀 شروع دانلود', callback_data: `opt:${p.id}:start`, style: 'success' }],
       [{ text: '✏️ نام فیلم', callback_data: `opt:${p.id}:name`, style: 'primary' }],
       [
         { text: '😈 کاور اتومات جانفدا', callback_data: `opt:${p.id}:coverauto`, style: p.cover_mode === 'auto' ? 'success' : 'primary' },
@@ -753,12 +782,16 @@ export class BotDO {
     if (p.nb_url && p.meta_status === 'failed') {
       rows.push([{ text: '🔁 تلاش دوباره خواندن NaughtyBlog', callback_data: `opt:${p.id}:nbretry`, style: 'primary' }]);
     }
+    if (p.nb_url) {
+      rows.push([{ text: '📋 وضعیت صف دانلود', callback_data: 'dlqueue', style: 'primary' }]);
+    }
     rows.push([{ text: '❌ لغو', callback_data: `opt:${p.id}:cancel`, style: 'danger' }]);
     return { inline_keyboard: rows };
   }
 
   async createOptPanel({ uid, chat_id, kind, url = '', torrent_file_id = '', title = '', custom_name = '', stream = null,
-    nb_url = '', film_key = null, meta = null, meta_status = '', meta_error = '', name_source = '', name_truncated = false, nb_pid = '' }) {
+    nb_url = '', film_key = null, meta = null, meta_status = '', meta_error = '', name_source = '', name_truncated = false, nb_pid = '',
+    dup_status = '', dup_error = '', dup_confirmed = false, dup_film_key = '' }) {
     this.cleanupPending();
     const p = {
       id: randomHex(5), uid: String(uid), chat_id, msg_id: 0, kind, url, torrent_file_id,
@@ -769,6 +802,9 @@ export class BotDO {
       meta_status: meta_status || '', meta_error: meta_error || '',
       name_source: name_source || (custom_name ? 'manual' : 'auto'),
       name_truncated: !!name_truncated, nb_pid: nb_pid || '',
+      dup_status: dup_status || '', dup_error: dup_error || '',
+      dup_confirmed: !!dup_confirmed, dup_film_key: dup_film_key || '',
+      dup_resume_start: false,
     };
     if (p.nb_url && !p.nb_pid) p.nb_pid = p.id;
     const sent = await tg(this.env, 'sendMessage', {
@@ -776,6 +812,14 @@ export class BotDO {
     });
     if (sent.ok && sent.result) p.msg_id = sent.result.message_id;
     this.savePending(p);
+    // Phase 3: film_key already known (successor panel) -> duplicate
+    // check right away, warning lands on this panel before Start.
+    if (p.nb_url && p.film_key && !p.dup_confirmed && p.dup_film_key !== p.film_key) {
+      try {
+        this.state.waitUntil(this.checkDuplicatePanel(p.id)
+          .catch((e) => console.error('dup check', e)));
+      } catch {}
+    }
     return p;
   }
 
@@ -813,6 +857,184 @@ export class BotDO {
       text: this.optPanelText(p), reply_markup: this.optPanelKeyboard(p),
     });
     if (sent.ok && sent.result) { p.msg_id = sent.result.message_id; this.savePending(p); }
+  }
+
+  // ==================== Phase 3: duplicate warning ====================
+  // Exact film_key only (never title guessing): ask the post-maker
+  // POST /internal/film-status {film_key} -> {status:
+  // 'published'|'queued'|'none'}. published/queued blocks Start
+  // until Carter taps «⚠️ با این حال ادامه بده». Any endpoint
+  // failure is diagnostic-only and never locks the download. A film
+  // with the same film_key already active/queued in THIS downloader
+  // (or in its automation) warns the same way.
+  dupWarning(p) {
+    return !!(p && ['published', 'queued', 'local'].includes(p.dup_status));
+  }
+
+  dupPanelLine(p) {
+    if (!p || !p.nb_url) return '';
+    if (p.dup_status === 'published') {
+      return p.dup_confirmed
+        ? '⚠️ <b>تکراری:</b> این فیلم قبلاً منتشر شده و خودت گفتی با این حال ادامه بده.\n'
+        : '⚠️⚠️ <b>هشدار تکراری: این فیلم قبلاً منتشر شده!</b> دانلود بدون تأیید تو شروع نمی‌شه؛ اگه بازم می‌خوایش «⚠️ با این حال ادامه بده» رو بزن، وگرنه لغو کن.\n';
+    }
+    if (p.dup_status === 'queued') {
+      return p.dup_confirmed
+        ? '⚠️ <b>تکراری:</b> این فیلم توی صف انتشار/پیش‌نمایش پست‌سازه و خودت گفتی با این حال ادامه بده.\n'
+        : '⚠️⚠️ <b>هشدار تکراری: این فیلم الان توی صف انتشار/پیش‌نمایش پست‌سازه!</b> دانلود بدون تأیید تو شروع نمی‌شه؛ اگه بازم می‌خوایش «⚠️ با این حال ادامه بده» رو بزن، وگرنه لغو کن.\n';
+    }
+    if (p.dup_status === 'local') {
+      return p.dup_confirmed
+        ? '⚠️ <b>تکراری:</b> همین فیلم توی دانلودر در حال آماده‌شدن/صف بود و خودت گفتی با این حال ادامه بده.\n'
+        : '⚠️⚠️ <b>هشدار تکراری: همین فیلم الان توی دانلودر در حال دانلود یا توی صفه!</b> دانلود دوم بدون تأیید تو شروع نمی‌شه؛ اگه بازم می‌خوایش «⚠️ با این حال ادامه بده» رو بزن، وگرنه لغو کن.\n';
+    }
+    if (p.dup_status === 'checking') {
+      return '🔎 در حال بررسی تکراری بودن فیلم…\n';
+    }
+    if (p.dup_status === 'error') {
+      return `ℹ️ بررسی تکراری بودن ممکن نشد${p.dup_error ? ` (<code>${escHtml(String(p.dup_error).slice(0, 160))}</code>)` : ''}؛ دانلود قفل نشد و عادی ادامه پیدا می‌کنه.\n`;
+    }
+    if (p.dup_status === 'none') {
+      return '✅ بررسی تکراری: این فیلم قبلاً منتشر نشده و توی صف انتشار هم نیست.\n';
+    }
+    return '';
+  }
+
+  // Same exact film_key already moving through this downloader?
+  localDupFilm(filmKey) {
+    if (!filmKey) return null;
+    for (const j of this.jobs.values()) {
+      if (j.film_key === filmKey && (ACTIVE.includes(j.status) || j.status === 'queued')) {
+        return { title: j.title || 'فیلم', status: j.status };
+      }
+    }
+    for (const k of Object.keys(this.kv)) {
+      if (!k.startsWith('auto:')) continue;
+      const rec = this.getJSON(k, null);
+      if (rec && rec.film_key === filmKey &&
+          (rec.status === 'pending' || rec.status === 'running')) {
+        return { title: rec.title || 'فیلم', status: rec.status };
+      }
+    }
+    return null;
+  }
+
+  async filmStatus(filmKey) {
+    if (!this.env.AUTO_KEY) throw new Error('AUTO_KEY روی ورکر دانلودر تنظیم نشده است.');
+    const res = await this.internalCall(
+      this.env.POST_BOT,
+      this.env.POST_BOT_URL || 'https://janfada-post-bot.r-danger7.workers.dev',
+      '/internal/film-status',
+      { film_key: filmKey },
+      { timeoutMs: 8000 });
+    const status = String((res && res.status) || '');
+    if (!['published', 'queued', 'none'].includes(status)) {
+      throw new Error(`پاسخ وضعیت فیلم نامعتبر بود (${status || 'خالی'})`);
+    }
+    return status;
+  }
+
+  // Run the duplicate check for an open panel and render the result
+  // on it. Never throws; endpoint failure -> dup_status 'error'.
+  async checkDuplicatePanel(pid, { force = false } = {}) {
+    let p = this.getPending(pid);
+    if (!p || !p.nb_url || !p.film_key || p.dup_confirmed) return p;
+    if (!force && p.dup_film_key === p.film_key &&
+        ['published', 'queued', 'local', 'none'].includes(p.dup_status)) return p;
+    const filmKey = p.film_key;
+    p.dup_status = 'checking';
+    this.savePending(p);
+    let status = '';
+    let error = '';
+    try {
+      status = await this.filmStatus(filmKey);
+    } catch (e) {
+      error = String((e && e.message) || e).slice(0, 300);
+    }
+    // Panel may have been started/cancelled while checking: the
+    // Start gate re-checks synchronously, so just drop the result.
+    p = this.getPending(pid);
+    if (!p || p.film_key !== filmKey || p.dup_confirmed) return p;
+    if (status === 'published' || status === 'queued') {
+      p.dup_status = status;
+      p.dup_error = '';
+    } else if (this.localDupFilm(filmKey)) {
+      p.dup_status = 'local';
+      p.dup_error = error;
+    } else if (error) {
+      p.dup_status = 'error';
+      p.dup_error = error;
+    } else {
+      p.dup_status = 'none';
+      p.dup_error = '';
+    }
+    p.dup_film_key = filmKey;
+    this.savePending(p);
+    await this.editOptPanel(p).catch(() => {});
+    return p;
+  }
+
+  // Synchronous gate at the Start tap. Returns {blocked:true} only
+  // for a confirmed duplicate (published/queued/local) that Carter
+  // has not confirmed. If film_key is not known yet, one extract
+  // call fetches it (pending answers carry film_key immediately);
+  // any failure there is diagnostic-only and the download proceeds.
+  async ensureDupGate(p) {
+    if (!p || !p.nb_url || p.dup_confirmed) return { blocked: false };
+    if (this.dupWarning(p)) return { blocked: true };
+    if (p.film_key && p.dup_film_key === p.film_key &&
+        ['none', 'error'].includes(p.dup_status)) return { blocked: false };
+    if (!p.film_key) {
+      try {
+        if (!this.env.AUTO_KEY) throw new Error('AUTO_KEY روی ورکر دانلودر تنظیم نشده است.');
+        const res = await this.internalCall(
+          this.env.POST_BOT,
+          this.env.POST_BOT_URL || 'https://janfada-post-bot.r-danger7.workers.dev',
+          '/internal/extract',
+          { nb_url: p.nb_url, retry: false },
+          { timeoutMs: 20000 });
+        const fresh = this.getPending(p.id);
+        if (!fresh) return { blocked: true, cancelled: true };
+        if (res.film_key) fresh.film_key = res.film_key;
+        if (res.meta) {
+          fresh.meta = JSON.parse(JSON.stringify(res.meta));
+          fresh.meta_status = 'ok';
+          fresh.meta_error = '';
+          if (fresh.name_source !== 'manual' && res.meta.filename) {
+            const sn = sanitizeAutoFilename(res.meta.filename);
+            fresh.custom_name = sn.name;
+            fresh.name_truncated = sn.truncated;
+          }
+          if (fresh.name_source !== 'manual' && res.meta.title) {
+            fresh.title = String(res.meta.title).slice(0, 180);
+          }
+        }
+        this.savePending(fresh);
+        Object.assign(p, fresh);
+      } catch (e) {
+        const fresh = this.getPending(p.id);
+        if (!fresh) return { blocked: true, cancelled: true };
+        fresh.dup_status = 'error';
+        fresh.dup_error = 'film_key برای بررسی تکراری گرفته نشد: ' +
+          String((e && e.message) || e).slice(0, 200);
+        this.savePending(fresh);
+        Object.assign(p, fresh);
+        return { blocked: false };
+      }
+    }
+    if (!p.film_key) {
+      const fresh = this.getPending(p.id);
+      if (!fresh) return { blocked: true, cancelled: true };
+      fresh.dup_status = 'error';
+      fresh.dup_error = 'film_key برای بررسی تکراری معلوم نشد';
+      this.savePending(fresh);
+      Object.assign(p, fresh);
+      return { blocked: false };
+    }
+    const checked = await this.checkDuplicatePanel(p.id, { force: true });
+    if (!checked || !this.getPending(p.id)) return { blocked: true, cancelled: true };
+    Object.assign(p, checked);
+    return { blocked: this.dupWarning(p) && !p.dup_confirmed };
   }
 
   async handleOptCallback(cq, uid, chatId, msgId, data) {
@@ -944,6 +1166,22 @@ export class BotDO {
       await this.startStreamProbe(uid, chatId, p.url, p.custom_name || '', msgId, nbFieldsFrom(p));
       return;
     }
+    if (action === 'dupgo') {
+      // Carter confirmed despite the duplicate warning. If the warning
+      // interrupted a Start tap, continue straight into the download
+      // with the options already chosen; otherwise back to the panel.
+      p.dup_confirmed = true;
+      const resume = !!p.dup_resume_start;
+      p.dup_resume_start = false;
+      this.savePending(p);
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: resume ? '⚠️ باشه، با این حال شروع شد!' : '⚠️ باشه، ادامه بده؛ شروع دانلود فعال شد.' });
+      if (resume) {
+        await this.startFromPanel(p, uid, chatId, msgId);
+      } else {
+        await this.editOptPanel(p);
+      }
+      return;
+    }
     if (action === 'start') {
       const wait = this.getJSON(`wait:${uid}`, null);
       if (wait && wait.pid === pid) {
@@ -952,6 +1190,41 @@ export class BotDO {
           text: '✏️ اول اسم/کاور را بفرستید یا /cancel بزنید، بعد شروع دانلود را بزنید.',
         });
       }
+      // Phase 3 duplicate gate: never start an NB film whose exact
+      // film_key is already published / in the publish queue (or
+      // already downloading here) without Carter's explicit confirm.
+      // Endpoint failure does NOT lock the download (diagnostic only).
+      const gate = await this.ensureDupGate(p);
+      if (gate.cancelled) {
+        await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '❌ لغو شده بود؛ دانلود شروع نشد.' });
+        return;
+      }
+      if (gate.blocked) {
+        const fresh = this.getPending(pid) || p;
+        fresh.dup_resume_start = true;
+        this.savePending(fresh);
+        await tg(this.env, 'answerCallbackQuery', {
+          callback_query_id: cq.id, show_alert: true,
+          text: '⚠️ این فیلم تکراریه؛ هشدار روی پنل اومده. اگه بازم می‌خوای، «با این حال ادامه بده» رو بزن.',
+        });
+        await this.editOptPanel(fresh);
+        return;
+      }
+      const ready = this.getPending(pid) || p;
+      ready.chat_id = chatId;
+      ready.msg_id = msgId;
+      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🚀 شروع شد!' });
+      await this.startFromPanel(ready, uid, chatId, msgId);
+      return;
+    }
+    await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'گزینه نامعتبر است.' });
+  }
+
+  // Start a download from the options panel (options exactly as set
+  // on the panel). Extracted so the duplicate-warning confirm can
+  // resume the interrupted Start tap with the same options.
+  async startFromPanel(p, uid, chatId, msgId) {
+      const pid = p.id;
       this.dropPending(pid);
       if (p.kind === 'yt' || p.kind === 'tw') {
         const probeId = 'p' + randomHex(5);
@@ -962,7 +1235,6 @@ export class BotDO {
           chat_id: chatId, msg_id: msgId, created: Date.now(), options: [],
         };
         this.saveProbe(probe);
-        await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🚀 شروع شد!' });
         await tg(this.env, 'editMessageText', {
           chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
           text: `🔎 <b>در حال بررسی لینک ${p.kind === 'yt' ? 'یوتیوب' : 'ایکس (توییتر)'} و استخراج کیفیت‌ها...</b>`,
@@ -984,12 +1256,9 @@ export class BotDO {
         opts: { subtitle: !!p.subtitle, cover_mode: p.cover_mode || '', intro: p.intro !== false, outro: p.outro !== false, watermark: p.watermark !== false, wm_pos: p.wm_pos || 'tl', stream: p.stream || null },
       });
       this.precreateAuto(j);
-      await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '🚀 شروع شد!' });
       await this.updateQueuedMsg(j);
       await this.tick();
-      return;
-    }
-    await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'گزینه نامعتبر است.' });
+      return j;
   }
 
   // ==================== Stream Analysis (sprobe) ====================
@@ -1343,9 +1612,18 @@ export class BotDO {
   // ==================== Job Queue & Auto-Cleanup ====================
   addJob({ kind, chat_id, msg_id, rid = 0, url = '', torrent_file_id = '', title = '', custom_name = '', cover_file_id = '', opts = {},
     nb_url = '', film_key = null, meta = null, meta_status = '', meta_error = '', name_source = '', name_truncated = false, nb_pid = '',
+    dup_status = '', dup_error = '', dup_confirmed = false,
     fix_for = '', fix_key = '', video_file_id = '', prev_outputs = null, only_outputs = null, retry_for = '' }) {
+    // Monotonic sequence: the daily download queue is strict FIFO by
+    // start-tap order, even for jobs created in the same millisecond.
+    let seq = 0;
+    try {
+      seq = Number(this.kv.job_seq || 0) + 1;
+      if (this.sql) this.setKV('job_seq', String(seq));
+      else this.kv.job_seq = String(seq);
+    } catch { seq = Date.now(); }
     const j = {
-      id: randomHex(6), kind, chat_id, msg_id, rid, url, torrent_file_id, cover_file_id,
+      id: randomHex(6), seq, kind, chat_id, msg_id, rid, url, torrent_file_id, cover_file_id,
       fix_for: fix_for || '', fix_key: fix_key || '', video_file_id: video_file_id || '',
       prev_outputs: prev_outputs || null,
       only_outputs: Array.isArray(only_outputs) ? only_outputs : null, retry_for: retry_for || '',
@@ -1354,6 +1632,8 @@ export class BotDO {
       nb_url: nb_url || '', film_key: film_key || null, meta: meta || null,
       meta_status: meta_status || '', meta_error: meta_error || '',
       name_source: name_source || '', name_truncated: !!name_truncated, nb_pid: nb_pid || '',
+      dup_status: dup_status || '', dup_error: dup_error || '', dup_confirmed: !!dup_confirmed,
+      queue_pos_shown: 0, queue_shown_key: '',
       status: 'queued', created: Date.now(), started: 0, hb: Date.now(), run_id: 0,
     };
     this.saveJob(j);
@@ -1368,10 +1648,16 @@ export class BotDO {
     if (j.meta_status === 'failed') {
       return '\n⚠️ استخراج اطلاعات NaughtyBlog ناموفق بود؛ دانلود بدون اسم خودکار ادامه دارد و لینک NaughtyBlog برای پیش‌نویس نگه داشته شده است.';
     }
+    let line = '';
     if (j.meta_status === 'ok' && j.meta && j.meta.title) {
-      return `\n✅ اطلاعات NaughtyBlog: <b>${escHtml(j.meta.title)}</b>`;
+      line = `\n✅ اطلاعات NaughtyBlog: <b>${escHtml(j.meta.title)}</b>`;
     }
-    return '';
+    if (j.dup_status === 'error') {
+      line += `\nℹ️ بررسی تکراری بودن ممکن نشد${j.dup_error ? ` (<code>${escHtml(String(j.dup_error).slice(0, 160))}</code>)` : ''}؛ دانلود قفل نشد و عادی ادامه داره.`;
+    } else if (j.dup_confirmed && ['published', 'queued', 'local'].includes(j.dup_status)) {
+      line += '\n⚠️ این فیلم تکراری بود و با تأیید خودت دانلودش شروع شد.';
+    }
+    return line;
   }
 
   // 4-line progress message (screenshot / teaser / film / direct).
@@ -1402,8 +1688,136 @@ export class BotDO {
     }).catch(() => {});
   }
 
-  async updateQueuedMsg(j) {
+  // ==================== Phase 3: daily download queue ====================
+  // NB+magnet films (admin automation jobs) run strictly one at a
+  // time, FIFO by start-tap sequence, each with its own panel
+  // options stored on the job. A film counts as occupying the queue
+  // from dispatch until its automation record reaches done/error
+  // (archive -> main-bot links -> post-maker draft), so previews
+  // enter the publish queue in queue order. Other job kinds keep
+  // their existing per-kind limits and are not blocked by this queue.
+  isNbQueueJob(j) {
+    return !!(j && j.nb_url && ['tr', 'st', 'dl', 'yt', 'tw'].includes(j.kind) &&
+      String(j.chat_id) === String(this.env.ADMIN_ID || ''));
+  }
+
+  nbQueuedJobs() {
+    return [...this.jobs.values()]
+      .filter((j) => this.isNbQueueJob(j) && j.status === 'queued')
+      .sort((a, b) => ((a.seq || 0) - (b.seq || 0)) || (a.created - b.created));
+  }
+
+  queuePosition(j) {
+    const idx = this.nbQueuedJobs().findIndex((x) => x.id === j.id);
+    return idx >= 0 ? idx + 1 : 0;
+  }
+
+  // What currently occupies the NB queue (other than excludeJobId):
+  // an active NB job, or a film whose automation is still running
+  // after its download job was dropped. Stale automation records
+  // (>15 min without an update) stop blocking so a dead automation
+  // can never lock the daily queue forever; Carter can retry that
+  // film manually from its progress message.
+  nbQueueBlocker(excludeJobId = '') {
+    for (const j of this.jobs.values()) {
+      if (j.id !== excludeJobId && this.isNbQueueJob(j) && ACTIVE.includes(j.status)) {
+        return { id: j.id, title: j.title || 'فیلم', stage: j.status };
+      }
+    }
+    const now = Date.now();
+    for (const k of Object.keys(this.kv)) {
+      if (!k.startsWith('auto:')) continue;
+      const rec = this.getJSON(k, null);
+      if (!rec || !rec.nb_url || rec.jobId === excludeJobId) continue;
+      if (String(rec.chatId) !== String(this.env.ADMIN_ID || '')) continue;
+      if (now - (rec.updated || rec.created || 0) > 15 * 60 * 1000) continue;
+      if (rec.status === 'pending' || rec.status === 'running') {
+        return { id: rec.jobId, title: rec.title || 'فیلم', stage: 'automation' };
+      }
+      // Download job dropped (link_done) but done/automation not yet
+      // settled: still occupying the queue.
+      if (rec.status === 'awaiting_outputs' && !this.jobs.get(rec.jobId)) {
+        return { id: rec.jobId, title: rec.title || 'فیلم', stage: 'automation' };
+      }
+    }
+    return null;
+  }
+
+  queueStatusText() {
+    const fa = (n) => String(n).replace(/\d/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[d]);
+    const stageFa = {
+      starting: 'در حال آماده‌سازی سرور', downloading: 'در حال دانلود',
+      uploading: 'در حال آپلود/پردازش خروجی‌ها', automation: 'دانلود تمام شده؛ اتوماسیون (آرشیو ← لینک‌ها ← پیش‌نمایش) در حال انجامه',
+    };
+    const blocker = this.nbQueueBlocker();
+    const waiting = this.nbQueuedJobs();
+    const lines = ['📋 <b>وضعیت صف دانلود</b>', '━━━━━━━━━━━━━━━━━━'];
+    if (blocker) {
+      lines.push(`🎬 <b>الان در حال آماده‌شدن:</b> ${escHtml(blocker.title)}`);
+      lines.push(`⏳ مرحله: ${stageFa[blocker.stage] || blocker.stage}`);
+    } else {
+      lines.push('🎬 الان هیچ فیلم NaughtyBlog در حال دانلود نیست.');
+    }
+    lines.push('');
+    if (waiting.length) {
+      lines.push(`⏳ <b>منتظرها (${fa(waiting.length)} فیلم، به ترتیب شروع):</b>`);
+      waiting.forEach((j, i) => {
+        lines.push(`${fa(i + 1)}. ${escHtml(j.title || 'فیلم')} — نفر ${fa(i + 1)}`);
+      });
+      lines.push('\nهر فیلم که تمام شد (موفق یا خطای نهایی)، نفر بعدی خودش شروع می‌شه و پیام پیشرفتش میاد.');
+    } else {
+      lines.push('⏳ صف انتظار خالیه؛ فیلم بعدی که شروع کنی، اگه چیزی در حال دانلود نباشه فوری شروع می‌شه.');
+    }
+    const otherActive = [...this.jobs.values()]
+      .filter((j) => ACTIVE.includes(j.status) && !this.isNbQueueJob(j) && j.kind !== 'tolink').length;
+    if (otherActive) {
+      lines.push(`\nℹ️ دانلودهای دیگه (غیر از فیلم‌های NaughtyBlog صف روزانه): ${fa(otherActive)} مورد در حال اجرا؛ صف روزانه فقط فیلم‌های NaughtyBlog رو یکی‌یکی می‌کنه.`);
+    }
+    return lines.join('\n');
+  }
+
+  // Re-render queued NB messages whose position/blocker changed.
+  async refreshQueuedMsgs() {
+    for (const j of this.nbQueuedJobs()) {
+      const pos = this.queuePosition(j);
+      const blocker = this.nbQueueBlocker(j.id);
+      const key = `${pos}|${blocker ? blocker.id : ''}`;
+      if (j.queue_shown_key !== key) await this.updateQueuedMsg(j, true);
+    }
+  }
+
+  scheduleTick() {
+    try {
+      const p = this.tick();
+      if (this.state && this.state.waitUntil) {
+        this.state.waitUntil(Promise.resolve(p)
+          .catch((e) => console.error('tick', e)));
+      }
+    } catch (e) { console.error('tick', e); }
+  }
+
+  async updateQueuedMsg(j, forceQueue = false) {
     if (this.isProgJob(j)) {
+      if (this.isNbQueueJob(j) && j.status === 'queued') {
+        const pos = this.queuePosition(j);
+        const blocker = this.nbQueueBlocker(j.id);
+        if (pos > 0 && (forceQueue || blocker || pos > 1)) {
+          const fa = (n) => String(n).replace(/\d/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[d]);
+          j.queue_pos_shown = pos;
+          j.queue_shown_key = `${pos}|${blocker ? blocker.id : ''}`;
+          this.saveJob(j);
+          await this.editProgJob(j,
+            `⏳ <b>در صف دانلود، نفر ${fa(pos)}</b>`,
+            (blocker ? `\n🎬 الان در حال آماده‌شدن: <b>${escHtml(blocker.title)}</b>؛ این فیلم با گزینه‌های خودش منتظره و نوبتش که شد خودش شروع می‌شه.` : '\nاین فیلم با گزینه‌های خودش منتظره و نوبتش که شد خودش شروع می‌شه.'),
+            [
+              [{ text: '❌ لغو این فیلم از صف', callback_data: `cancel:${j.id}`, style: 'danger' }],
+              [{ text: '📋 وضعیت صف دانلود', callback_data: 'dlqueue', style: 'primary' }],
+            ]);
+          return;
+        }
+        j.queue_shown_key = '';
+        this.saveJob(j);
+      }
       await this.editProgJob(j, '🕒 <b>در صف انتظار...</b>');
       return;
     }
@@ -1493,24 +1907,45 @@ export class BotDO {
     }
 
     const limits = { dl: this.cfg.dl.max, tr: this.cfg.tr.max, tolink: 3, yt: this.cfg.yt.max, tw: this.cfg.yt.max, st: this.cfg.yt.max, fixout: 2 };
+    // Phase 3 daily queue: only the head NB film may dispatch, and
+    // only while no other NB film/automation occupies the queue.
+    let nbCandidateId = null;
+    if (!this.nbQueueBlocker()) {
+      const head = this.nbQueuedJobs()[0];
+      if (head) nbCandidateId = head.id;
+    }
     for (const kind of ['fixout', 'dl', 'tr', 'tolink', 'yt', 'tw', 'st']) {
       const mine = [...this.jobs.values()].filter((j) => j.kind === kind);
       let active = mine.filter((j) => ACTIVE.includes(j.status)).length;
-      const queued = mine.filter((j) => j.status === 'queued').sort((a, b) => a.created - b.created);
+      const queued = mine.filter((j) => j.status === 'queued')
+        .sort((a, b) => ((a.seq || 0) - (b.seq || 0)) || (a.created - b.created));
 
       for (const j of queued) {
+        if (this.isNbQueueJob(j) && j.id !== nbCandidateId) continue;
         if (active >= limits[kind]) break;
+        const wasNbCandidate = j.id === nbCandidateId;
         j.status = 'starting';
         j.started = now;
         j.hb = now;
+        j.queue_pos_shown = 0;
+        j.queue_shown_key = '';
         this.saveJob(j);
 
         const r = await this.dispatch({ id: j.id, kind: j.kind });
         if (!r.ok) {
           this.dropJob(j.id);
           await this.finalizeProgError(j, `خطا در ارسال به گیت‌هاب: ${r.error}`);
+          if (wasNbCandidate) {
+            // A failed head never locks the queue: promote the next
+            // film (same tick if its kind loop is still ahead,
+            // otherwise the again-loop re-runs dispatch).
+            const head = this.nbQueuedJobs()[0];
+            nbCandidateId = head ? head.id : null;
+            this.again = true;
+          }
           continue;
         }
+        if (wasNbCandidate) nbCandidateId = null;
         if (this.isProgJob(j)) {
           await this.editProgJob(j, '🚀 <b>در حال آماده‌سازی سرور گیت‌هاب...</b>');
         } else {
@@ -1523,6 +1958,9 @@ export class BotDO {
         active++;
       }
     }
+
+    // Daily queue: positions of waiting films may have changed.
+    await this.refreshQueuedMsgs().catch((e) => console.error('queue refresh', e));
 
     // Delete expired links (skip permanent links where exp >= NEVER_SEC * 1000)
     for (const l of [...this.links.values()]) {
@@ -1702,6 +2140,8 @@ export class BotDO {
       footer: `\n🔍 خطا: <code>${escHtml(rec.error.slice(0, 300))}</code>` +
         '\n🔁 با دکمه‌های زیر فقط مرحله‌های ناقص دوباره انجام می‌شن؛ خروجی‌های آماده دست نمی‌خورن.',
     });
+    // Final error releases the daily queue: next film starts itself.
+    this.scheduleTick();
     return rec;
   }
 
@@ -1716,6 +2156,7 @@ export class BotDO {
       // automatic fresh-runner retry) and answers pending meanwhile.
       // Poll until meta lands; panel stays usable meanwhile and a
       // manual rename always wins (applyExtractResult).
+      let earlyKey = '';
       for (let attempt = 0; attempt < 24; attempt++) {
         const res = await this.internalCall(
           this.env.POST_BOT,
@@ -1724,6 +2165,14 @@ export class BotDO {
           { nb_url: nbUrl, retry: forceRetry && attempt === 0 },
           { timeoutMs: 30000 });
         if (res.pending) {
+          // Pending answers carry film_key immediately: store it and
+          // run the duplicate check on the open panel right away, so
+          // the warning is there before Carter taps Start.
+          if (res.film_key && res.film_key !== earlyKey) {
+            earlyKey = res.film_key;
+            await this.applyFilmKeyEarly(pid, earlyKey)
+              .catch((e) => console.error('dup early', e));
+          }
           if (attempt === 23) {
             throw new Error('استخراج رانر ناتی‌بلاگ بیش از حد طول کشید؛ '
               + (Array.isArray(res.diag) ? res.diag.join(' | ').slice(0, 300) : ''));
@@ -1746,6 +2195,48 @@ export class BotDO {
         : String((e && e.message) || e).slice(0, 500);
     }
     await this.applyExtractResult(pid, result, error);
+  }
+
+  // film_key known before metadata lands: attach it wherever the
+  // film currently lives and duplicate-check the open panel.
+  async applyFilmKeyEarly(pid, filmKey) {
+    if (!filmKey) return;
+    let pending = this.getPending(pid);
+    if (!pending) {
+      for (const k of Object.keys(this.kv)) {
+        if (!k.startsWith('opt:')) continue;
+        const cand = this.getJSON(k, null);
+        if (cand && cand.nb_pid === pid) { pending = this.getPending(cand.id); break; }
+      }
+    }
+    if (pending) {
+      if (!pending.film_key) {
+        pending.film_key = filmKey;
+        this.savePending(pending);
+      }
+      await this.checkDuplicatePanel(pending.id);
+      return;
+    }
+    for (const probe of this.probes.values()) {
+      if (probe.nb_pid === pid && !probe.film_key) {
+        probe.film_key = filmKey;
+        this.saveProbe(probe);
+      }
+    }
+    for (const j of this.jobs.values()) {
+      if (j.nb_pid === pid && !j.film_key) {
+        j.film_key = filmKey;
+        this.saveJob(j);
+      }
+    }
+    for (const k of Object.keys(this.kv)) {
+      if (!k.startsWith('auto:')) continue;
+      const rec = this.getJSON(k, null);
+      if (rec && rec.nb_pid === pid && !rec.film_key) {
+        rec.film_key = filmKey;
+        this.saveAuto(rec);
+      }
+    }
   }
 
   async applyExtractResult(pid, result, error) {
@@ -1780,6 +2271,10 @@ export class BotDO {
       }
       this.savePending(pending);
       await this.editOptPanel(pending);
+      if (result && result.film_key) {
+        await this.checkDuplicatePanel(pending.id)
+          .catch((e) => console.error('dup check', e));
+      }
       return;
     }
     // 2) Probe in flight: carry the metadata to the eventual job/panel.
@@ -2129,6 +2624,7 @@ export class BotDO {
       nb_url: rec.nb_url || '', film_key: rec.film_key || null, meta: rec.meta || null,
       meta_status: rec.meta_status || '', meta_error: rec.meta_error || '',
       name_source: rec.name_source || '', nb_pid: rec.nb_pid || '',
+      dup_confirmed: true,
       prev_outputs: { ...(rec.outputs || {}) },
       only_outputs: onlyKeys, retry_for: rec.jobId,
     });
@@ -2384,6 +2880,8 @@ export class BotDO {
         header: '✅🎉 <b>هر چهار خروجی آماده شد</b>',
         footer: '\n🤖 اتوماسیون جانفدا هم کامل شد؛ پیش‌نمایش توی ربات پست‌ساز آماده‌ست 😈',
       });
+      // Preview is in the publish queue: release the daily queue.
+      this.scheduleTick();
       return rec;
     } catch (e) {
       rec.status = 'error';
@@ -2415,6 +2913,9 @@ export class BotDO {
         header: '🤖⚠️ <b>اتوماسیون کامل نشد</b>',
         footer: `\n🔍 خطا: <code>${escHtml(rec.error.slice(0, 300))}</code>`,
       });
+      // Automation error is final for this film (manual retry stays
+      // on its buttons); it must not lock the daily queue.
+      this.scheduleTick();
       return rec;
     }
   }
@@ -2634,6 +3135,11 @@ export class BotDO {
       if (d.ids && d.exp && d.chat) {
         this.saveLink({ id: j.id, chat: String(d.chat), ids: d.ids, exp: Number(d.exp) * 1000 });
       }
+      // Touch the automation record: between link_done (job drop)
+      // and done/automation settling, this film still occupies the
+      // daily queue (nbQueueBlocker orphan rule, fresh timestamp).
+      const autoRec = this.loadAuto(j.retry_for || j.id);
+      if (autoRec) this.saveAuto(autoRec);
       // Fix-output jobs must survive link_done: /hook/done still has
       // to merge the rebuilt output into the automation record.
       if (j.kind !== 'fixout') {
@@ -3081,6 +3587,10 @@ function nbFieldsFrom(x) {
     name_source: x.name_source || '',
     name_truncated: !!x.name_truncated,
     nb_pid: x.nb_pid || '',
+    dup_status: x.dup_status || '',
+    dup_error: x.dup_error || '',
+    dup_confirmed: !!x.dup_confirmed,
+    dup_film_key: x.dup_film_key || '',
   };
 }
 
