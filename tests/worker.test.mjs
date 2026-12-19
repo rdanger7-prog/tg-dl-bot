@@ -1031,3 +1031,246 @@ test('phase3 queue: link_done drop still occupies queue until automation settles
     assert.equal(bot.jobs.get(j2.id).status, 'starting');
   } finally { restore(); }
 });
+
+// ---- Late auto-name: Start tapped before NaughtyBlog metadata ----
+// Carter's BrattySis panel (2026-12-19): extraction takes ~2 min and
+// the name still showed «پیش‌فرض». Starting then must NOT lose the
+// auto name: it lands on job+record, rides the heartbeat response to
+// the runner (applied before processing/final upload), and outputs
+// already sent get corrected in place. Manual name always wins.
+const AUTO_META = {
+  title: 'Amalia Davis - Bratty Sis',
+  filename: '@Janfadaxxx Amalia Davis - Bratty Sis.mp4',
+};
+
+async function startBeforeMeta(bot, calls, extra = {}) {
+  const p = await bot.createOptPanel({
+    uid: '777', chat_id: 777, kind: 'tr', url: MAGNET,
+    title: 'BrattySis 26 12 18 Amalia Davis',
+    nb_url: NB, film_key: null, meta_status: 'extracting', ...extra,
+  });
+  const panelMsg = calls.tg.filter((c) => c.method === 'sendMessage').pop();
+  await bot.handleOptCallback(cq, '777', 777, 800, `opt:${p.id}:start`);
+  const job = [...bot.jobs.values()][0];
+  return { p, panelMsg, job };
+}
+
+test('late name: start before meta -> meta lands on job+record+heartbeat', async () => {
+  const { bot, calls, restore } = makePhase3({ filmStatus: 'none' });
+  try {
+    const { p, panelMsg, job } = await startBeforeMeta(bot, calls);
+    // Panel promised the exact behaviour; job started with no name.
+    assert.ok(panelMsg.body.text.includes(
+      'شروع شد؛ اسم خودکار وقتی اطلاعات رسید روی فایل می‌نشیند'), panelMsg.body.text);
+    assert.ok(panelMsg.body.text.includes('<i>پیش‌فرض</i>'));
+    assert.equal(job.custom_name, '');
+    assert.equal(job.meta_status, 'extracting');
+    const statusEdit = calls.tg.filter((c) => c.method === 'editMessageText').pop();
+    assert.ok(statusEdit.body.text.includes(
+      'شروع شد؛ اسم خودکار وقتی اطلاعات رسید روی فایل می‌نشیند'), statusEdit.body.text);
+
+    await bot.applyExtractResult(p.id, { film_key: 'fk1', meta: AUTO_META }, '');
+    assert.equal(job.custom_name, AUTO_META.filename);
+    assert.equal(job.meta_status, 'ok');
+    const rec = bot.loadAuto(job.id);
+    assert.equal(rec.custom_name, AUTO_META.filename);
+    assert.equal(rec.job_spec.custom_name, AUTO_META.filename);
+    assert.equal(rec.meta_status, 'ok');
+
+    // Runner learns the final filename from the heartbeat response.
+    bot.env.RUNNER_KEY = 'rk';
+    const req = {
+      headers: { get: () => 'rk' },
+      json: async () => ({ id: job.id, status: 'downloading' }),
+    };
+    const res = await bot.handleRunnerHook(req, '/hook/hb');
+    const body = await res.json();
+    assert.equal(body.nb.custom_name, AUTO_META.filename);
+    assert.equal(body.nb.meta_status, 'ok');
+  } finally { restore(); }
+});
+
+test('late name: manual name always wins over late metadata', async () => {
+  const { bot, calls, restore } = makePhase3({ filmStatus: 'none' });
+  try {
+    const { p, job } = await startBeforeMeta(bot, calls, {
+      custom_name: 'اسم دستی من.mp4', name_source: 'manual',
+    });
+    assert.equal(job.custom_name, 'اسم دستی من.mp4');
+    await bot.applyExtractResult(p.id, { film_key: 'fk1', meta: AUTO_META }, '');
+    assert.equal(job.custom_name, 'اسم دستی من.mp4');
+    const rec = bot.loadAuto(job.id);
+    assert.equal(rec.custom_name, 'اسم دستی من.mp4');
+    assert.equal(rec.job_spec.custom_name, 'اسم دستی من.mp4');
+    assert.equal(rec.meta_status, 'ok'); // metadata still merges for the preview
+    bot.env.RUNNER_KEY = 'rk';
+    const res = await bot.handleRunnerHook({
+      headers: { get: () => 'rk' },
+      json: async () => ({ id: job.id, status: 'downloading' }),
+    }, '/hook/hb');
+    assert.equal((await res.json()).nb.custom_name, '');
+  } finally { restore(); }
+});
+
+test('late name: extraction failure -> default name + Persian diagnostic + preview completes', async () => {
+  const { bot, calls, restore } = makePhase3({ filmStatus: 'none' });
+  try {
+    const { p, job } = await startBeforeMeta(bot, calls);
+    await bot.applyExtractResult(p.id, null, 'کپچای NaughtyBlog (403)');
+    assert.equal(job.custom_name, '');
+    assert.equal(job.meta_status, 'failed');
+    const rec = bot.loadAuto(job.id);
+    assert.equal(rec.meta_status, 'failed');
+    const diag = bot.nbDiagLine(job);
+    assert.ok(diag.includes('اسم پیش‌فرض ماند'), diag);
+    assert.ok(diag.includes('کپچای NaughtyBlog (403)'), diag);
+    const note = calls.tg.filter((c) => c.method === 'sendMessage').pop();
+    assert.ok(note.body.text.includes('اسم پیش‌فرض ماند'), note.body.text);
+    // Draft still completes the preview queue with the failure state.
+    const draft = buildDraftPayload({ ...rec, links: LINKS });
+    assert.equal(draft.meta_status, 'failed');
+    assert.ok(draft.meta_error.includes('کپچا'));
+  } finally { restore(); }
+});
+
+test('late name: meta after outputs sent -> captions/direct/record corrected, no re-download', async () => {
+  const { bot, calls, restore } = makePhase3({ filmStatus: 'none' });
+  const innerFetch = globalThis.fetch;
+  const manifest = { v: 1, n: 'BrattySis 26 12 18 Amalia Davis.mp4', s: 100, c: 19, e: 4102444800, p: [['videos/chunk.bin', 'CFID', 100]] };
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('/file/bot')) {
+      return { ok: true, status: 200, json: async () => manifest };
+    }
+    if (u.endsWith('/getFile')) {
+      const body = JSON.parse(init.body);
+      return { ok: true, status: 200, json: async () => ({
+        ok: true, result: { file_path: body.file_id === 'NEWMFID' ? 'documents/new.json' : 'documents/old.json' },
+      }) };
+    }
+    if (u.endsWith('/sendDocument')) {
+      assert.ok(init.body instanceof FormData);
+      return { ok: true, status: 200, json: async () => ({
+        ok: true, result: { message_id: 950, document: { file_id: 'NEWMFID' } },
+      }) };
+    }
+    return innerFetch(url, init);
+  };
+  try {
+    bot.env.STORE_CHAT = '-100999';
+    const job = bot.addJob({
+      kind: 'tr', chat_id: 777, msg_id: 800, url: MAGNET,
+      title: 'BrattySis 26 12 18 Amalia Davis',
+      nb_url: NB, film_key: 'fk1', meta_status: 'extracting', nb_pid: 'pid-late',
+    });
+    bot.precreateAuto(job);
+    const rec = bot.loadAuto(job.id);
+    rec.status = 'done';
+    rec.links = { ...LINKS };
+    rec.archive = { screenshot: 501, teaser: 502, video: 503, direct: 504 };
+    rec.outputs = {
+      screenshot_msg_id: 11, teaser_msg_id: 12, video_msg_id: 13,
+      direct_url: 'https://dl.example/dl/4102444800/oldsig/OLDMFID/b2xk/BrattySis.mp4',
+      direct_msg_id: 14,
+      title: 'BrattySis 26 12 18 Amalia Davis',
+      sent_title: 'BrattySis 26 12 18 Amalia Davis',
+      screenshot_caption: '🖼️ <b>BrattySis 26 12 18 Amalia Davis</b>\n⏱ 30:00 | 📐 1920x1080 | 📦 500 MB',
+    };
+    bot.saveAuto(rec);
+    bot.dropJob(job.id); // download finished; only the record remains
+
+    await bot.applyExtractResult('pid-late', { film_key: 'fk1', meta: AUTO_META }, '');
+
+    const stem = '@Janfadaxxx Amalia Davis - Bratty Sis';
+    const after = bot.loadAuto(job.id);
+    assert.equal(after.custom_name, AUTO_META.filename);
+    assert.equal(after.outputs.title, stem);
+    assert.equal(after.outputs.sent_title, stem);
+    assert.ok(after.outputs.direct_url.includes('/NEWMFID/'), after.outputs.direct_url);
+    assert.ok(decodeURIComponent(after.outputs.direct_url).endsWith(AUTO_META.filename));
+    const caps = calls.tg.filter((c) => c.method === 'editMessageCaption');
+    assert.deepEqual(caps.map((c) => c.body.message_id), [11, 12, 13]);
+    assert.ok(caps[0].body.caption.includes(stem) && caps[0].body.caption.includes('⏱ 30:00'), caps[0].body.caption);
+    assert.ok(caps[2].body.caption.includes(stem));
+    const directEdits = calls.tg.filter((c) => c.method === 'editMessageText' &&
+      String(c.body.text || '').includes('لینک دانلود مستقیم'));
+    assert.deepEqual(directEdits.map((c) => c.body.message_id), [14, 504]);
+    const note = calls.tg.filter((c) => c.method === 'sendMessage').pop();
+    assert.ok(note.body.text.includes('اسم خودکار NaughtyBlog رسید'), note.body.text);
+    assert.ok(note.body.text.includes('دوباره دانلود/انکد نشد'), note.body.text);
+    // Preview draft re-posted with metadata (queue completes).
+    const draft = calls.post.filter((c) => c.url.endsWith('/internal/draft')).pop();
+    assert.equal(draft.body.meta_status, 'ok');
+    assert.equal(draft.body.metadata.title, AUTO_META.title);
+  } finally { globalThis.fetch = innerFetch; restore(); }
+});
+
+// ---- Manual «نام فیلم» follows the Janfada auto-name template ----
+import { normalizeManualFilename } from '../worker.js';
+test('manual name: Carter example gets @Janfadaxxx prefix + .mp4', () => {
+  const r = normalizeManualFilename('Katy Rose & Daruma Rai - STUCK in a Desk Chair');
+  assert.equal(r.name, '@Janfadaxxx Katy Rose & Daruma Rai - STUCK in a Desk Chair.mp4');
+  assert.equal(r.truncated, false);
+});
+test('manual name: existing prefix / .mp4 never duplicated', () => {
+  const want = '@Janfadaxxx Katy Rose & Daruma Rai - STUCK in a Desk Chair.mp4';
+  assert.equal(normalizeManualFilename('@Janfadaxxx Katy Rose & Daruma Rai - STUCK in a Desk Chair').name, want);
+  assert.equal(normalizeManualFilename('Katy Rose & Daruma Rai - STUCK in a Desk Chair.mp4').name, want);
+  assert.equal(normalizeManualFilename('@Janfadaxxx Katy Rose & Daruma Rai - STUCK in a Desk Chair.mp4').name, want);
+  assert.equal(normalizeManualFilename('@janfadaxxx  Katy Rose & Daruma Rai - STUCK in a Desk Chair.MP4').name, want);
+});
+test('manual name: other extension becomes .mp4, illegal chars cleaned', () => {
+  assert.equal(normalizeManualFilename('Katy Rose - Film.mkv').name,
+    '@Janfadaxxx Katy Rose - Film.mp4');
+  assert.equal(normalizeManualFilename('A/B: C*D?').name, '@Janfadaxxx A_B_ C_D.mp4');
+});
+test('manual name: length cap + truncation flag like auto path', () => {
+  const r = normalizeManualFilename('A'.repeat(250));
+  assert.equal(r.truncated, true);
+  assert.equal(r.name.length, 204);
+  assert.ok(r.name.startsWith('@Janfadaxxx '));
+});
+test('manual name button: panel shows the full final name before start', async () => {
+  const { bot, calls, restore } = makePhase3({ filmStatus: 'none' });
+  try {
+    const p = await bot.createOptPanel({
+      uid: '777', chat_id: 777, kind: 'tr', url: MAGNET, title: 'Film',
+      nb_url: NB, film_key: 'fk1', meta_status: 'extracting',
+    });
+    bot.setJSON('wait:777', { action: 'opt_name', pid: p.id });
+    await bot.handleWaitInput('777', 777,
+      { text: 'Katy Rose & Daruma Rai - STUCK in a Desk Chair' },
+      { action: 'opt_name', pid: p.id });
+    const pending = bot.getPending(p.id);
+    assert.equal(pending.custom_name,
+      '@Janfadaxxx Katy Rose & Daruma Rai - STUCK in a Desk Chair.mp4');
+    assert.equal(pending.name_source, 'manual');
+    const panel = calls.tg.filter((c) => c.method === 'sendMessage').pop();
+    assert.ok(panel.body.text.includes(
+      '<code>@Janfadaxxx Katy Rose &amp; Daruma Rai - STUCK in a Desk Chair.mp4</code>'),
+      panel.body.text);
+  } finally { restore(); }
+});
+
+// ---- NB extraction speed: fast early polling, parallel dispatch ----
+import { nbPollDelayMs } from '../worker.js';
+test('nb poll delay: 2-5s early, backs off to 8s (was flat 15s)', () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 20].map(nbPollDelayMs),
+    [2000, 2000, 3000, 3000, 4000, 5000, 5000, 6000, 8000, 8000]);
+});
+test('nb cache hit landing before panel save is not dropped', async () => {
+  const { bot, calls, restore } = makePhase3({ filmStatus: 'none' });
+  try {
+    const applying = bot.applyExtractResult('pid-early',
+      { film_key: 'fk1', meta: AUTO_META }, '');
+    await new Promise((r) => setTimeout(r, 300));
+    await bot.createOptPanel({
+      id: 'pid-early', uid: '777', chat_id: 777, kind: 'tr', url: MAGNET,
+      title: 'BrattySis', nb_url: NB, film_key: null, meta_status: 'extracting',
+    });
+    await applying;
+    const pending = bot.getPending('pid-early');
+    assert.equal(pending.meta_status, 'ok');
+    assert.equal(pending.custom_name, AUTO_META.filename);
+  } finally { restore(); }
+});

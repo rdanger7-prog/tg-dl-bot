@@ -214,7 +214,7 @@ from concurrent.futures import ThreadPoolExecutor as _TPE
 
 def load_prog():
     tree = ast.parse(SRC.read_text(encoding="utf-8"))
-    wanted = {"_prog_waiting", "prog_reset", "prog_bar",
+    wanted = {"_prog_waiting", "prog_reset", "prog_bar", "nb_footer",
               "render_progress_text", "parse_ffmpeg_progress"}
     nodes = []
     for n in tree.body:
@@ -223,7 +223,8 @@ def load_prog():
         elif isinstance(n, ast.FunctionDef) and n.name in wanted:
             nodes.append(n)
     ns = {"html": _html, "KIND": "tr", "PROG": {}, "PROG_ENABLED": False,
-          "PROG_TITLE": "", "PROG_DETAIL": "", "OUTPUTS_CURRENT": {}}
+          "PROG_TITLE": "", "PROG_DETAIL": "", "OUTPUTS_CURRENT": {},
+          "PROG_FOOTER": "", "JOB_REF": None}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SRC), "exec"), ns)
     return ns
 

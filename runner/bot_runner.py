@@ -140,6 +140,8 @@ PROG = {}
 PROG_ENABLED = False
 PROG_TITLE = ""
 PROG_DETAIL = ""
+PROG_FOOTER = ""
+JOB_REF = None
 PROG_LAST_EDIT = [0.0]
 OUTPUTS_CURRENT = {}
 
@@ -151,10 +153,13 @@ def _prog_waiting():
 def prog_reset(job):
     """Initial 4-line state from carried-over outputs / fix target."""
     global PROG, PROG_ENABLED, PROG_TITLE, PROG_DETAIL, OUTPUTS_CURRENT
+    global PROG_FOOTER, JOB_REF
+    JOB_REF = job
     kind = job.get("kind") or KIND
     PROG_ENABLED = kind in ("tr", "st", "dl", "yt", "tw", "fixout")
     PROG_TITLE = job.get("custom_name") or job.get("title") or "فیلم"
     PROG_DETAIL = ""
+    PROG_FOOTER = nb_footer(job)
     prev = job.get("prev_outputs") or {}
     OUTPUTS_CURRENT = {k: v for k, v in prev.items() if v not in (None, "")}
     # [] is meaningful: rebuild none of screenshot/teaser/direct
@@ -178,6 +183,61 @@ def prog_reset(job):
         else:
             PROG[key] = _prog_waiting()
     return PROG
+
+
+def nb_footer(job):
+    """Persian NaughtyBlog/name line for the status message."""
+    if not job or not job.get("nb_url"):
+        return ""
+    manual = job.get("name_source") == "manual"
+    status = job.get("meta_status") or ""
+    if status == "extracting":
+        if manual:
+            return "🔎 اطلاعات NaughtyBlog هنوز در راهه؛ اسم دستی تو روی فایل می‌نشیند و برنده می‌ماند."
+        return "🔎 شروع شد؛ اسم خودکار وقتی اطلاعات رسید روی فایل می‌نشیند."
+    if status == "failed":
+        err = str(job.get("meta_error") or "")[:200]
+        diag = f" (<code>{html.escape(err)}</code>)" if err else ""
+        if manual:
+            return (f"⚠️ استخراج اطلاعات NaughtyBlog ناموفق بود{diag}؛ "
+                    "اسم دستی تو سر جاش می‌ماند و پیش‌نمایش با دکمه‌ی «🔁 تلاش دوباره» توی پست‌ساز کامل می‌شود.")
+        return (f"⚠️ استخراج اطلاعات NaughtyBlog ناموفق بود{diag}؛ "
+                "اسم پیش‌فرض ماند و پیش‌نمایش با دکمه‌ی «🔁 تلاش دوباره» توی پست‌ساز کامل می‌شود.")
+    if status == "ok" and not manual and job.get("custom_name"):
+        return f"✏️ اسم خودکار روی فایل نشست: <code>{html.escape(str(job['custom_name']))}</code>"
+    if status == "ok" and manual:
+        return "✏️ اسم دستی تو برنده ماند."
+    return ""
+
+
+def apply_nb_update(resp):
+    """Apply a late NaughtyBlog name/failure from a heartbeat reply.
+
+    Mutates the live job dict so every later stage (sheet, teaser,
+    rename-before-upload, direct-link manifest) uses the auto name
+    even though Start was tapped before metadata arrived. A manual
+    name always wins. Returns True when the filename changed.
+    """
+    global PROG_TITLE, PROG_FOOTER
+    nb = (resp or {}).get("nb") if isinstance(resp, dict) else None
+    if not nb or JOB_REF is None:
+        return False
+    changed = False
+    if nb.get("meta_status"):
+        JOB_REF["meta_status"] = nb["meta_status"]
+    if "meta_error" in nb:
+        JOB_REF["meta_error"] = nb.get("meta_error") or ""
+    if nb.get("name_source"):
+        JOB_REF["name_source"] = nb["name_source"]
+    if (nb.get("custom_name") and JOB_REF.get("name_source") != "manual"
+            and JOB_REF.get("custom_name") != nb["custom_name"]):
+        JOB_REF["custom_name"] = nb["custom_name"]
+        if nb.get("title"):
+            JOB_REF["title"] = nb["title"]
+        PROG_TITLE = os.path.splitext(str(nb["custom_name"]))[0]
+        changed = True
+    PROG_FOOTER = nb_footer(JOB_REF)
+    return changed
 
 
 def prog_bar(pct, length=12):
@@ -229,7 +289,9 @@ def hb_payload(status):
 
 
 def hook_hb(status):
-    return hook("/hook/hb", hb_payload(status))
+    resp = hook("/hook/hb", hb_payload(status))
+    apply_nb_update(resp)
+    return resp
 
 
 def prog_edit(job, header="", footer="", buttons=True, force=False):
@@ -242,7 +304,9 @@ def prog_edit(job, header="", footer="", buttons=True, force=False):
     payload = {
         "chat_id": job["chat_id"], "message_id": job["msg_id"],
         "parse_mode": "HTML",
-        "text": render_progress_text(PROG, PROG_TITLE, header, footer, PROG_DETAIL),
+        "text": render_progress_text(
+            PROG, PROG_TITLE, header,
+            "\n".join(x for x in [footer, PROG_FOOTER] if x), PROG_DETAIL),
     }
     if buttons:
         payload["reply_markup"] = {"inline_keyboard": [[
@@ -2587,6 +2651,38 @@ def burn_hardsub(job, video_path: Path, info: dict):
     raise SubtitleError("burn_failed")
 
 # ---------------- Upload to Telegram ----------------
+async def wait_for_auto_name(job, timeout=240):
+    """Bounded wait at the processing gate for late NB metadata.
+
+    Start may be tapped while extraction is still running (~1-2
+    min). The download itself is never delayed; only final
+    processing/upload waits, up to `timeout` seconds, polling the
+    worker heartbeat for the auto name / final failure. On timeout
+    the default name proceeds and the worker corrects captions /
+    direct link / record when metadata eventually lands. A manual
+    name never waits. Returns True when the auto name is present.
+    """
+    if (not job.get("nb_url") or job.get("name_source") == "manual"
+            or job.get("custom_name")):
+        return bool(job.get("custom_name"))
+    if (job.get("meta_status") or "") != "extracting":
+        return False
+    deadline = time.time() + timeout
+    while True:
+        hook_hb("uploading")
+        if job.get("custom_name"):
+            prog_edit(job, force=True)
+            return True
+        if (job.get("meta_status") or "") != "extracting":
+            prog_edit(job, force=True)
+            return False
+        if time.time() >= deadline:
+            return False
+        prog_set(job, "video", "active",
+                 "منتظر رسیدن اسم خودکار NaughtyBlog…", None, detail="")
+        await asyncio.sleep(15)
+
+
 async def upload_media(job, files, store_chat="", link_hours=24):
     global PROG_TITLE
     app = Client("bot_session", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
@@ -2615,6 +2711,8 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                "تورنت تک‌فایل اعمال می‌شود و روی این دانلود اعمال نشد.")
         diagnostics.append(msg)
         notify(job, msg)
+    if videos and not multi_auto_block:
+        await wait_for_auto_name(job)
     try:
         for fpath in files:
             single = fpath == main_file
@@ -2740,6 +2838,11 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                         notify(job, "⚠️ افزودن اینترو/اوترو ناموفق بود؛ فیلم بدون آن‌ها ارسال می‌شود.")
 
                 # ✏️ true filename before upload (rename only, never re-encode)
+                if single and not multi_auto_block and job.get("nb_url") \
+                        and not custom_name and job.get("name_source") != "manual":
+                    hook_hb("uploading")
+                    if job.get("custom_name"):
+                        custom_name = job["custom_name"]
                 if eff_force_ext and src_ext != eff_force_ext:
                     msg = (f"ℹ️ پسوند فایل منبع {src_ext or 'نامشخص'} بود؛ بدون انکد مجدد "
                            f"خروجی با پسوند {eff_force_ext} ارسال می‌شود (فقط تغییر نام).")
@@ -2751,6 +2854,10 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                     PROG_TITLE = display_name
                 info["size"] = fpath.stat().st_size
                 cap_name = html.escape(display_name)
+                sent_title = display_name
+                screenshot_caption = (f"🖼️ <b>{cap_name}</b>\n"
+                                      f"⏱ {fmt_ts(info['duration'])} | 📐 {info['width']}x{info['height']} | "
+                                      f"📦 {human_size(info['size'])}")
 
                 sheet_msg = None
                 if sheet_path and sheet_path.exists():
@@ -2761,9 +2868,7 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                         sheet_msg = await app.send_photo(
                             chat_id=job["chat_id"],
                             photo=str(sheet_path),
-                            caption=(f"🖼️ <b>{cap_name}</b>\n"
-                                     f"⏱ {fmt_ts(info['duration'])} | 📐 {info['width']}x{info['height']} | "
-                                     f"📦 {human_size(info['size'])}"),
+                            caption=screenshot_caption,
                         )
                     except Exception as e:
                         sheet_msg = None
@@ -2775,6 +2880,8 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                             "screenshot_msg_id": getattr(sheet_msg, "id", None),
                             "screenshot_file_id": getattr(getattr(sheet_msg, "photo", None), "file_id", None),
                             "title": display_name,
+                            "sent_title": sent_title,
+                            "screenshot_caption": screenshot_caption,
                         })
                         prog_done(job, "screenshot")
 
@@ -2803,6 +2910,7 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                             "teaser_msg_id": getattr(teaser_msg, "id", None),
                             "teaser_file_id": getattr(getattr(teaser_msg, "video", None), "file_id", None),
                             "title": display_name,
+                            "sent_title": sent_title,
                         })
                         prog_done(job, "teaser")
 
@@ -2845,10 +2953,24 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                         "video_msg_id": getattr(video_msg, "id", None),
                         "video_file_id": getattr(getattr(video_msg, "video", None), "file_id", None),
                         "title": display_name,
+                        "sent_title": sent_title,
+                        "screenshot_caption": screenshot_caption,
                     })
                 prog_done(job, "video")
 
                 if single:
+                    # Name may have landed during the video upload:
+                    # at least the direct-link manifest/message and
+                    # the record title get the auto name (captions
+                    # are corrected by the worker; sent_title keeps
+                    # the name the captions actually carry).
+                    if job.get("nb_url") and job.get("name_source") != "manual":
+                        hook_hb("uploading")
+                        late_name = job.get("custom_name") or ""
+                        if late_name and fpath.name != late_name:
+                            fpath = rename_for_upload(fpath, late_name, eff_force_ext)
+                            display_name = fpath.stem
+                            PROG_TITLE = display_name
                     direct_info = None
                     if want("direct"):
                         try:
@@ -2893,6 +3015,8 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                         "direct_msg_id": (direct_info or {}).get("direct_msg_id"),
                         "direct_msg_error": (direct_info or {}).get("direct_msg_error"),
                         "title": display_name,
+                        "sent_title": sent_title,
+                        "screenshot_caption": screenshot_caption,
                         "diagnostics": diagnostics,
                     }
                     OUTPUTS_CURRENT.update(

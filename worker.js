@@ -452,14 +452,21 @@ export class BotDO {
         });
         return;
       }
-      const p = await this.createOptPanel({
+      // Dispatch extraction immediately on message receipt, in
+      // parallel with sending the panel (applyExtractResult retries
+      // briefly if a cache hit lands before the panel is saved).
+      const pid = randomHex(5);
+      this.state.waitUntil(this.extractNbMeta(pid, nbParsed.nbUrl)
+        .catch((e) => console.error('nb extract', e)));
+      await this.createOptPanel({
+        id: pid,
         uid, chat_id: chatId, kind: 'tr', url: nbParsed.magnet,
         title: magnetTitle(nbParsed.magnet, nbParsed.manualName),
-        custom_name: nbParsed.manualName,
+        custom_name: nbParsed.manualName
+          ? normalizeManualFilename(nbParsed.manualName).name : '',
         nb_url: nbParsed.nbUrl, film_key: null, meta: null, meta_status: 'extracting',
         name_source: nbParsed.manualName ? 'manual' : 'auto',
       });
-      this.state.waitUntil(this.extractNbMeta(p.id, nbParsed.nbUrl).catch((e) => console.error('nb extract', e)));
       return;
     }
 
@@ -549,12 +556,17 @@ export class BotDO {
         await tg(this.env, 'sendMessage', { chat_id: chatId, text: '✏️ اسم فیلم را به‌صورت متن بفرستید (یا /cancel):' });
         return true;
       }
-      pending.custom_name = text.slice(0, 220);
+      const normalized = normalizeManualFilename(text);
+      pending.custom_name = normalized.name;
       pending.name_source = 'manual';
-      pending.name_truncated = false;
+      pending.name_truncated = normalized.truncated;
       this.savePending(pending);
       this.setKV(`wait:${uid}`, '');
-      await tg(this.env, 'sendMessage', { chat_id: chatId, text: `✅ اسم فیلم تنظیم شد: <b>${escHtml(pending.custom_name)}</b>`, parse_mode: 'HTML' });
+      await tg(this.env, 'sendMessage', {
+        chat_id: chatId, parse_mode: 'HTML',
+        text: `✅ اسم نهایی فایل تنظیم شد:\n<code>${escHtml(pending.custom_name)}</code>` +
+          (normalized.truncated ? '\n⚠️ اسم طولانی بود و کوتاه شد.' : ''),
+      });
       await this.resendOptPanel(pending);
       return true;
     }
@@ -699,9 +711,11 @@ export class BotDO {
     let nbLine = '';
     if (p.nb_url) {
       if (p.meta_status === 'extracting') {
-        nbLine = '🔎 <b>NaughtyBlog:</b> در حال خواندن اطلاعات فیلم از مسیر رانر… حدود یک تا دو دقیقه؛ می‌توانی همین حالا دانلود را شروع کنی و اسم خودکار وقتی رسید روی پنل می‌نشیند.\n';
+        nbLine = p.name_source === 'manual'
+          ? '🔎 <b>NaughtyBlog:</b> در حال خواندن اطلاعات فیلم از مسیر رانر… معمولاً حدود نیم دقیقه (اگر صف رانر شلوغ باشد بیشتر)؛ می‌توانی همین حالا دانلود را شروع کنی و اسم دستی تو برنده می‌ماند.\n'
+          : '🔎 <b>NaughtyBlog:</b> در حال خواندن اطلاعات فیلم از مسیر رانر… معمولاً حدود نیم دقیقه (اگر صف رانر شلوغ باشد بیشتر)؛ می‌توانی همین حالا دانلود را شروع کنی — شروع شد؛ اسم خودکار وقتی اطلاعات رسید روی فایل می‌نشیند.\n';
       } else if (p.meta_status === 'failed') {
-        nbLine = `⚠️ <b>NaughtyBlog:</b> استخراج اطلاعات ناموفق بود${p.meta_error ? ` (<code>${escHtml(p.meta_error)}</code>)` : ''}؛ دانلود مگنت بدون اسم خودکار ادامه پیدا می‌کند و لینک NaughtyBlog برای پیش‌نویس نگه داشته می‌شود.\n`;
+        nbLine = `⚠️ <b>NaughtyBlog:</b> استخراج اطلاعات ناموفق بود${p.meta_error ? ` (<code>${escHtml(p.meta_error)}</code>)` : ''}؛ اسم پیش‌فرض می‌ماند و دانلود مگنت بدون اسم خودکار ادامه پیدا می‌کند؛ لینک NaughtyBlog برای پیش‌نمایش نگه داشته می‌شود.\n`;
       } else if (p.meta_status === 'ok') {
         const m = p.meta || {};
         const bits = [m.studio, m.series].filter(Boolean).join(' • ');
@@ -711,12 +725,15 @@ export class BotDO {
         }
       }
       if (p.name_truncated) {
-        nbLine += `⚠️ اسم خودکار طولانی بود و کوتاه شد؛ اسم نهایی فایل: <code>${escHtml(p.custom_name)}</code>\n`;
+        nbLine += `⚠️ اسم طولانی بود و کوتاه شد؛ اسم نهایی فایل: <code>${escHtml(p.custom_name)}</code>\n`;
       }
       if (p.name_source === 'manual' && p.custom_name) {
         nbLine += '✏️ اسم دستی تو روی اسم خودکار NaughtyBlog اولویت دارد.\n';
       }
       nbLine += this.dupPanelLine(p);
+    }
+    if (!p.nb_url && p.name_truncated && p.custom_name) {
+      nbLine += `⚠️ اسم طولانی بود و کوتاه شد؛ اسم نهایی فایل: <code>${escHtml(p.custom_name)}</code>\n`;
     }
     return (
       `🎛️ <b>گزینه‌های دانلود</b> — ${kindLabel}\n` +
@@ -789,12 +806,12 @@ export class BotDO {
     return { inline_keyboard: rows };
   }
 
-  async createOptPanel({ uid, chat_id, kind, url = '', torrent_file_id = '', title = '', custom_name = '', stream = null,
+  async createOptPanel({ id = '', uid, chat_id, kind, url = '', torrent_file_id = '', title = '', custom_name = '', stream = null,
     nb_url = '', film_key = null, meta = null, meta_status = '', meta_error = '', name_source = '', name_truncated = false, nb_pid = '',
     dup_status = '', dup_error = '', dup_confirmed = false, dup_film_key = '' }) {
     this.cleanupPending();
     const p = {
-      id: randomHex(5), uid: String(uid), chat_id, msg_id: 0, kind, url, torrent_file_id,
+      id: id || randomHex(5), uid: String(uid), chat_id, msg_id: 0, kind, url, torrent_file_id,
       title: String(title || 'فیلم').slice(0, 180),
       custom_name: String(custom_name || '').slice(0, 220),
       cover_file_id: '', cover_mode: 'auto', subtitle: false, intro: true, outro: true, watermark: true, wm_pos: 'tl', stream, created: Date.now(),
@@ -1071,7 +1088,7 @@ export class BotDO {
       await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '✏️ اسم فیلم را بفرستید' });
       await tg(this.env, 'sendMessage', {
         chat_id: chatId, parse_mode: 'HTML',
-        text: '✏️ <b>اسم دلخواه فیلم را بفرستید</b> (بدون پسوند هم می‌شود):\n<i>همین اسم، نام واقعی فایل در تلگرام می‌شود. برای لغو /cancel بزنید.</i>',
+        text: '✏️ <b>اسم دلخواه فیلم را بفرستید</b> (بدون پسوند هم می‌شود):\n<i>خودم به قالب جانفدا درش میارم: <code>@Janfadaxxx اسم فیلم.mp4</code> و اسم نهایی کامل روی پنل نشون داده می‌شه. برای لغو /cancel بزنید.</i>',
       });
       return;
     }
@@ -1640,25 +1657,41 @@ export class BotDO {
     return j;
   }
 
-  nbJobDiagLine(j) {
-    if (!j || !j.nb_url) return '';
-    if (j.meta_status === 'extracting') {
-      return '\n🔎 استخراج اطلاعات NaughtyBlog هنوز تمام نشده؛ اسم خودکار به این دانلود نرسید، ولی اطلاعات فیلم هنگام ساخت پیش‌نویس اضافه می‌شود.';
+  // Persian NaughtyBlog/name diagnostic shared by the job status
+  // message and the automation record's final progress message.
+  nbDiagLine(x) {
+    if (!x || !x.nb_url) return '';
+    const manual = x.name_source === 'manual';
+    if (x.meta_status === 'extracting') {
+      return manual
+        ? '\n🔎 اطلاعات NaughtyBlog هنوز در راهه؛ اسم دستی تو روی فایل می‌نشیند و برنده می‌ماند.'
+        : '\n🔎 شروع شد؛ اسم خودکار وقتی اطلاعات رسید روی فایل می‌نشیند.';
     }
-    if (j.meta_status === 'failed') {
-      return '\n⚠️ استخراج اطلاعات NaughtyBlog ناموفق بود؛ دانلود بدون اسم خودکار ادامه دارد و لینک NaughtyBlog برای پیش‌نویس نگه داشته شده است.';
+    if (x.meta_status === 'failed') {
+      return `\n⚠️ استخراج اطلاعات NaughtyBlog ناموفق بود${x.meta_error ? ` (<code>${escHtml(String(x.meta_error).slice(0, 200))}</code>)` : ''}؛ ` +
+        (manual
+          ? 'اسم دستی تو سر جاش می‌ماند و پیش‌نمایش با دکمه‌ی «🔁 تلاش دوباره» توی پست‌ساز کامل می‌شود.'
+          : 'اسم پیش‌فرض ماند و پیش‌نمایش با دکمه‌ی «🔁 تلاش دوباره» توی پست‌ساز کامل می‌شود.');
     }
     let line = '';
-    if (j.meta_status === 'ok' && j.meta && j.meta.title) {
-      line = `\n✅ اطلاعات NaughtyBlog: <b>${escHtml(j.meta.title)}</b>`;
+    if (x.meta_status === 'ok' && x.meta && x.meta.title) {
+      line = `\n✅ اطلاعات NaughtyBlog: <b>${escHtml(x.meta.title)}</b>`;
+      const autoName = x.custom_name || (x.outputs && x.outputs.title) || '';
+      if (!manual && autoName) {
+        line += `\n✏️ اسم خودکار روی فایل نشست: <code>${escHtml(autoName)}</code>`;
+      } else if (manual) {
+        line += '\n✏️ اسم دستی تو برنده ماند.';
+      }
     }
-    if (j.dup_status === 'error') {
-      line += `\nℹ️ بررسی تکراری بودن ممکن نشد${j.dup_error ? ` (<code>${escHtml(String(j.dup_error).slice(0, 160))}</code>)` : ''}؛ دانلود قفل نشد و عادی ادامه داره.`;
-    } else if (j.dup_confirmed && ['published', 'queued', 'local'].includes(j.dup_status)) {
+    if (x.dup_status === 'error') {
+      line += `\nℹ️ بررسی تکراری بودن ممکن نشد${x.dup_error ? ` (<code>${escHtml(String(x.dup_error).slice(0, 160))}</code>)` : ''}؛ دانلود قفل نشد و عادی ادامه داره.`;
+    } else if (x.dup_confirmed && ['published', 'queued', 'local'].includes(x.dup_status)) {
       line += '\n⚠️ این فیلم تکراری بود و با تأیید خودت دانلودش شروع شد.';
     }
     return line;
   }
+
+  nbJobDiagLine(j) { return this.nbDiagLine(j); }
 
   // 4-line progress message (screenshot / teaser / film / direct).
   // The runner edits the same message while working; the worker
@@ -2057,6 +2090,7 @@ export class BotDO {
       nb_url: j.nb_url || '', film_key: j.film_key || null, meta: j.meta || null,
       meta_status: j.meta_status || '', meta_error: j.meta_error || '',
       name_source: j.name_source || '', nb_pid: j.nb_pid || '',
+      custom_name: j.custom_name || '', name_truncated: !!j.name_truncated,
       outputs: {}, prog: initialProgState(null, null, ''),
       prog_msg_id: j.msg_id || 0, title: j.title || '',
       job_spec: jobSpecFrom(j),
@@ -2082,6 +2116,11 @@ export class BotDO {
       }
     }
     if (outputs && typeof outputs === 'object') {
+      if (rec.nb_url && rec.meta_status === 'ok' && rec.name_source !== 'manual' &&
+          rec.custom_name && outputs.title &&
+          outputs.title !== rec.custom_name.replace(/\.mp4$/i, '')) {
+        outputs = { ...outputs, title: rec.custom_name.replace(/\.mp4$/i, '') };
+      }
       rec.outputs = rec.outputs || {};
       for (const [k, v] of Object.entries(outputs)) {
         if (v !== null && v !== undefined && v !== '') rec.outputs[k] = v;
@@ -2095,9 +2134,11 @@ export class BotDO {
   async updateProgMessage(rec, { header = '', footer = '', buttons = undefined } = {}) {
     if (!rec || !rec.prog_msg_id) return;
     const state = progStateFromRec(rec);
+    const diag = this.nbDiagLine(rec);
     const text = renderProgressText({
       title: (rec.outputs && rec.outputs.title) || rec.title || 'فیلم',
-      state, header, footer,
+      state, header,
+      footer: (footer || '') + (diag && !(footer || '').includes(diag.trim()) ? diag : ''),
     });
     const rows = buttons === undefined ? progressButtons(rec) : buttons;
     await tg(this.env, 'editMessageText', {
@@ -2152,12 +2193,15 @@ export class BotDO {
     let error = '';
     try {
       if (!this.env.AUTO_KEY) throw new Error('AUTO_KEY روی ورکر دانلودر تنظیم نشده است.');
-      // Post-maker runs GitHub-runner extraction (~1-2 min, one
-      // automatic fresh-runner retry) and answers pending meanwhile.
-      // Poll until meta lands; panel stays usable meanwhile and a
-      // manual rename always wins (applyExtractResult).
+      // Post-maker runs GitHub-runner extraction and answers
+      // pending meanwhile. Measured on live nbjob records
+      // (2026-12-19): dispatch->done is typically 17-19s, with
+      // GitHub-runner queue outliers of several minutes, so poll
+      // fast early (2-5s) and back off, keeping a ~6min window.
+      // Panel stays usable meanwhile; manual rename always wins.
       let earlyKey = '';
-      for (let attempt = 0; attempt < 24; attempt++) {
+      const startedAt = Date.now();
+      for (let attempt = 0; ; attempt++) {
         const res = await this.internalCall(
           this.env.POST_BOT,
           this.env.POST_BOT_URL || 'https://janfada-post-bot.r-danger7.workers.dev',
@@ -2173,11 +2217,12 @@ export class BotDO {
             await this.applyFilmKeyEarly(pid, earlyKey)
               .catch((e) => console.error('dup early', e));
           }
-          if (attempt === 23) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed > 6 * 60 * 1000) {
             throw new Error('استخراج رانر ناتی‌بلاگ بیش از حد طول کشید؛ '
               + (Array.isArray(res.diag) ? res.diag.join(' | ').slice(0, 300) : ''));
           }
-          await new Promise((r) => setTimeout(r, 15000));
+          await new Promise((r) => setTimeout(r, nbPollDelayMs(attempt)));
           continue;
         }
         result = {
@@ -2239,7 +2284,7 @@ export class BotDO {
     }
   }
 
-  async applyExtractResult(pid, result, error) {
+  async applyExtractResult(pid, result, error, retried = false) {
     const clone = (v) => (v ? JSON.parse(JSON.stringify(v)) : null);
     // 1) Panel still open (same panel, or a successor panel carrying
     //    nb_pid, e.g. after stream analysis): update it in place.
@@ -2297,12 +2342,21 @@ export class BotDO {
       this.saveProbe(probe);
       return;
     }
-    // 3) Download already started (or finished): merge film_key/meta into
-    //    the job and the pre-created automation record so the draft gets
-    //    them. The auto filename deliberately does NOT rename a started
-    //    download; Carter was told that in the queued message.
+    // 3) Download already started (or finished): the auto name is
+    //    NOT lost. It lands on the job + automation record right
+    //    away; the runner picks it up from the heartbeat response
+    //    and applies it before processing/final upload (it also
+    //    waits a bounded time at that gate while extraction is
+    //    still running). If outputs were already sent with the
+    //    default name, lateNameCorrection fixes captions, the
+    //    direct-link manifest/message and the record in place --
+    //    never a re-download, never a re-encode. A manual name
+    //    always wins and is never overwritten.
+    const auto = result && result.meta && result.meta.filename
+      ? sanitizeAutoFilename(result.meta.filename) : null;
     let found = false;
     let chatId = null;
+    const touchedRecs = [];
     for (const j of this.jobs.values()) {
       if (j.nb_pid !== pid) continue;
       found = true;
@@ -2312,6 +2366,11 @@ export class BotDO {
         j.meta = clone(result.meta);
         j.meta_status = 'ok';
         j.meta_error = '';
+        if (auto && j.name_source !== 'manual') {
+          j.custom_name = auto.name;
+          j.name_truncated = auto.truncated;
+          if (result.meta.title) j.title = String(result.meta.title).slice(0, 180);
+        }
       } else {
         j.meta_status = 'failed';
         j.meta_error = error;
@@ -2329,32 +2388,209 @@ export class BotDO {
         rec.meta = clone(result.meta);
         rec.meta_status = 'ok';
         rec.meta_error = '';
+        if (auto && rec.name_source !== 'manual') {
+          rec.custom_name = auto.name;
+          rec.name_truncated = auto.truncated;
+          if (result.meta.title) rec.title = String(result.meta.title).slice(0, 180);
+          if (rec.job_spec) {
+            rec.job_spec.custom_name = auto.name;
+            if (result.meta.title) rec.job_spec.title = String(result.meta.title).slice(0, 180);
+          }
+        }
       } else {
         rec.meta_status = 'failed';
         rec.meta_error = error;
       }
       this.saveAuto(rec);
+      touchedRecs.push(rec);
+    }
+    // Outputs already sent under the default name: correct them in
+    // place (captions / direct manifest+message / record).
+    if (result && auto) {
+      for (const rec of touchedRecs) {
+        if (rec.name_source === 'manual') continue;
+        await this.lateNameCorrection(rec, auto)
+          .catch((e) => console.error('late name correction', e && e.message));
+      }
     }
     // Extraction landed after download+automation finished: re-send
     // the draft so meta/cover (or the captcha state) merge into the
     // preview already waiting in the post-maker. Post-maker dedupes
     // by job_id and fills empty fields only.
-    for (const k of Object.keys(this.kv)) {
-      if (!k.startsWith('auto:')) continue;
-      const rec = this.getJSON(k, null);
-      if (!rec || rec.nb_pid !== pid || rec.status !== 'done' || !rec.links) continue;
+    for (const rec of touchedRecs) {
+      if (rec.status !== 'done' || !rec.links) continue;
       await this.postDraft(rec).catch((e) =>
         console.error('late draft re-post', e && e.message));
     }
     if (error && found && chatId) {
+      // Final failure: default name stays, Persian diagnostic on the
+      // status message (runner footer via heartbeat while active;
+      // final progress message here when already settled), and the
+      // preview still completes via the draft meta_status=failed.
+      for (const rec of touchedRecs) {
+        if (rec.prog_msg_id && ['done', 'error'].includes(rec.status)) {
+          await this.updateProgMessage(rec, {
+            header: rec.status === 'done'
+              ? '✅🎉 <b>هر چهار خروجی آماده شد</b>' : '❌ <b>کار کامل نشد</b>',
+          }).catch(() => {});
+        }
+      }
       await tg(this.env, 'sendMessage', {
         chat_id: chatId, parse_mode: 'HTML',
         text: `⚠️ استخراج اطلاعات NaughtyBlog ناموفق بود (<code>${escHtml(error)}</code>)؛ ` +
-          'دانلود فیلم ادامه دارد، ولی اسم خودکار نیامد. ' +
-          'پیش‌نمایش توی ربات پست‌ساز با لینک‌ها میاد و دکمه‌ی «🔁 تلاش دوباره خواندن ناتی‌بلاگ» توی همون پیش‌نمایش هست.',
+          'اسم پیش‌فرض ماند و دانلود فیلم ادامه دارد. ' +
+          'پیش‌نمایش توی ربات پست‌ساز با لینک‌ها کامل می‌شود و دکمه‌ی «🔁 تلاش دوباره خواندن ناتی‌بلاگ» توی همون پیش‌نمایش هست.',
       }).catch(() => {});
     }
-    // Neither panel/probe/job/record: Carter cancelled; drop silently.
+    if (!found) {
+      // Extraction was dispatched in parallel with the panel send;
+      // a cache hit can land before the panel is saved. Retry the
+      // lookup briefly before assuming Carter cancelled.
+      if (!retried) {
+        await new Promise((r) => setTimeout(r, 1500));
+        return this.applyExtractResult(pid, result, error, true);
+      }
+      // Neither panel/probe/job/record: Carter cancelled; drop silently.
+    }
+  }
+
+  // Meta arrived after some/all outputs were already sent under
+  // the default (torrent) name. Telegram cannot rename a sent
+  // file, so correct everything that CAN be corrected without a
+  // re-download or re-encode: captions of screenshot/teaser/video
+  // in Carter's chat, the direct-link manifest name + its message
+  // (and the archive copy of that message), outputs.title and the
+  // progress message. Archive media captions stay empty by design
+  // and main-bot links keep working (old direct URL stays valid).
+  async lateNameCorrection(rec, auto) {
+    const o = rec.outputs || {};
+    const stem = auto.name.replace(/\.mp4$/i, '');
+    const oldTitle = o.sent_title || o.title || '';
+    if (!oldTitle || oldTitle === stem) return { corrected: false };
+    if (!o.video_msg_id && !o.screenshot_msg_id && !o.teaser_msg_id && !o.direct_url) {
+      return { corrected: false };
+    }
+    const cap = (t) => escHtml(t);
+    if (o.screenshot_msg_id) {
+      const stored = o.screenshot_caption || '';
+      const caption = stored && stored.includes(cap(oldTitle))
+        ? stored.split(cap(oldTitle)).join(cap(stem))
+        : `🖼️ <b>${cap(stem)}</b>`;
+      await tg(this.env, 'editMessageCaption', {
+        chat_id: rec.chatId, message_id: o.screenshot_msg_id,
+        parse_mode: 'HTML', caption,
+      }).catch(() => {});
+      o.screenshot_caption = caption;
+    }
+    if (o.teaser_msg_id) {
+      await tg(this.env, 'editMessageCaption', {
+        chat_id: rec.chatId, message_id: o.teaser_msg_id,
+        parse_mode: 'HTML', caption: `🎞️ <b>تیزر ${cap(stem)}</b>`,
+      }).catch(() => {});
+    }
+    if (o.video_msg_id) {
+      await tg(this.env, 'editMessageCaption', {
+        chat_id: rec.chatId, message_id: o.video_msg_id,
+        parse_mode: 'HTML', caption: `🎬 <b>${cap(stem)}</b>`,
+        reply_markup: { inline_keyboard: [[
+          { text: '✏️ تغییر کپشن', callback_data: 'rename_post' }]] },
+      }).catch(() => {});
+    }
+    let directRenamed = false;
+    if (/^https:\/\//.test(o.direct_url || '')) {
+      const renamed = await this.renameDirectManifest(o.direct_url, auto.name)
+        .catch(() => null);
+      if (renamed) {
+        o.direct_url = renamed;
+        directRenamed = true;
+        const text = '🔗 <b>لینک دانلود مستقیم فیلم آماده شد!</b>\n\n' +
+          `📄 <code>${cap(auto.name)}</code>\n\n<code>${cap(renamed)}</code>`;
+        const markup = { inline_keyboard: [[
+          { text: '⬇️ دانلود مستقیم', url: renamed }]] };
+        if (o.direct_msg_id) {
+          await tg(this.env, 'editMessageText', {
+            chat_id: rec.chatId, message_id: o.direct_msg_id,
+            parse_mode: 'HTML', link_preview_options: { is_disabled: true },
+            text, reply_markup: markup,
+          }).catch(() => {});
+        }
+        const archiveChat = Number(this.env.ARCHIVE_CHAT || -1005612062492);
+        if (rec.archive && rec.archive.direct) {
+          await tg(this.env, 'editMessageText', {
+            chat_id: archiveChat, message_id: rec.archive.direct,
+            parse_mode: 'HTML', link_preview_options: { is_disabled: true },
+            text, reply_markup: markup,
+          }).catch(() => {});
+        }
+      }
+    }
+    o.title = stem;
+    o.sent_title = stem;
+    rec.outputs = o;
+    rec.title = (rec.meta && rec.meta.title) || stem;
+    this.saveAuto(rec);
+    if (rec.prog_msg_id && ['done', 'error', 'pending', 'running'].includes(rec.status)) {
+      await this.updateProgMessage(rec, {
+        header: rec.status === 'done'
+          ? '✅🎉 <b>هر چهار خروجی آماده شد</b>' : '',
+        footer: rec.status === 'done'
+          ? '\n🤖 اتوماسیون جانفدا هم کامل شد؛ پیش‌نمایش توی ربات پست‌ساز آماده‌ست 😈' : '',
+      }).catch(() => {});
+    }
+    if (o.video_msg_id && rec.name_late_notified !== auto.name) {
+      rec.name_late_notified = auto.name;
+      this.saveAuto(rec);
+      await tg(this.env, 'sendMessage', {
+        chat_id: rec.chatId, parse_mode: 'HTML',
+        text: '✏️ <b>اسم خودکار NaughtyBlog رسید</b> و روی کپشن‌ها' +
+          (directRenamed ? '، لینک مستقیم' : '') +
+          ' و رکورد اتوماسیون نشست:\n' +
+          `<code>${cap(auto.name)}</code>\n` +
+          'فیلم قبل از رسیدن اطلاعات ارسال شده بود و تلگرام اسم داخلی فایل ارسال‌شده را عوض نمی‌کند؛ ' +
+          'برای همین فیلم دوباره دانلود/انکد نشد. پیش‌نمایش پست‌ساز با اطلاعات درست کامل است 😈',
+      }).catch(() => {});
+    }
+    return { corrected: true, directRenamed };
+  }
+
+  // Rename only the direct-link manifest's stored filename: fetch
+  // the small manifest JSON, change m.n, upload a fresh manifest to
+  // the store channel and rebuild the signed URL. Chunk parts (the
+  // film itself) are untouched; the old URL keeps working.
+  async renameDirectManifest(directUrl, newName) {
+    const store = this.env.STORE_CHAT;
+    if (!store) return null;
+    const u = new URL(directUrl);
+    const seg = u.pathname.split('/').slice(2); // dl/<exp>/<sig>/<mfid>/<mp64>/<name>
+    const [expS, , mfid] = seg;
+    const exp = Number(expS);
+    if (!exp || !mfid) return null;
+    const gf = await tg(this.env, 'getFile', { file_id: mfid });
+    if (!gf.ok || !gf.result || !gf.result.file_path) return null;
+    const mr = await fetch(
+      `https://api.telegram.org/file/bot${this.env.BOT_TOKEN}/${gf.result.file_path}`);
+    if (!mr.ok) return null;
+    const manifest = await mr.json().catch(() => null);
+    if (!manifest || !Array.isArray(manifest.p)) return null;
+    if (manifest.n === newName) return directUrl;
+    manifest.n = newName;
+    const form = new FormData();
+    form.append('chat_id', String(store));
+    form.append('disable_notification', 'true');
+    form.append('disable_content_type_detection', 'true');
+    form.append('document', new Blob([JSON.stringify(manifest)],
+      { type: 'application/json' }), 'manifest.json');
+    const up = await fetch(`https://api.telegram.org/bot${this.env.BOT_TOKEN}/sendDocument`,
+      { method: 'POST', body: form });
+    const uj = await up.json().catch(() => null);
+    const newMfid = uj && uj.ok && uj.result && uj.result.document
+      ? uj.result.document.file_id : '';
+    if (!newMfid) return null;
+    const gf2 = await tg(this.env, 'getFile', { file_id: newMfid });
+    if (!gf2.ok || !gf2.result || !gf2.result.file_path) return null;
+    const mp64 = b64urlEncode(gf2.result.file_path);
+    const sig = await dlSig(this.env, newMfid, exp);
+    return `${u.origin}/dl/${exp}/${sig}/${newMfid}/${mp64}/${encodeURIComponent(newName)}`;
   }
 
   // Draft payload for the post-maker. meta_status/meta_error always
@@ -2619,7 +2855,8 @@ export class BotDO {
     const j = this.addJob({
       kind: spec.kind, chat_id: rec.chatId, msg_id: rec.prog_msg_id || 0,
       url: spec.url || '', torrent_file_id: spec.torrent_file_id || '',
-      title: spec.title || rec.title || 'فیلم', custom_name: spec.custom_name || '',
+      title: (rec.custom_name && rec.name_source !== 'manual' ? rec.title : spec.title) || rec.title || 'فیلم',
+      custom_name: spec.custom_name || rec.custom_name || '',
       cover_file_id: spec.cover_file_id || '', opts: spec.opts || {},
       nb_url: rec.nb_url || '', film_key: rec.film_key || null, meta: rec.meta || null,
       meta_status: rec.meta_status || '', meta_error: rec.meta_error || '',
@@ -2943,7 +3180,7 @@ export class BotDO {
     if (!rec.prog_msg_id && job.msg_id) rec.prog_msg_id = job.msg_id;
     if (!rec.title && job.title) rec.title = job.title;
     if (!rec.job_spec) rec.job_spec = jobSpecFrom(job);
-    for (const f of ['nb_url', 'film_key', 'meta', 'meta_status', 'meta_error', 'name_source', 'nb_pid']) {
+    for (const f of ['nb_url', 'film_key', 'meta', 'meta_status', 'meta_error', 'name_source', 'nb_pid', 'custom_name', 'name_truncated']) {
       if ((rec[f] === undefined || rec[f] === null || rec[f] === '') && job[f]) rec[f] = job[f];
     }
     this.mergeProg(rec, prog, outputs);
@@ -3129,7 +3366,19 @@ export class BotDO {
         this.mergeProg(rec, d.prog, d.outputs);
         this.saveAuto(rec);
       }
-      return json({ stop: false });
+      // Late auto-name channel: if NaughtyBlog metadata landed
+      // after Start, the runner learns the final filename (or the
+      // final failure) from this heartbeat response and applies it
+      // before processing/final upload. Manual name always wins.
+      const nb = j.nb_url ? {
+        meta_status: j.meta_status || '',
+        meta_error: j.meta_error || '',
+        name_source: j.name_source || '',
+        custom_name: j.name_source === 'manual' ? '' : (j.custom_name || ''),
+        title: j.title || '',
+        name_truncated: !!j.name_truncated,
+      } : null;
+      return json(nb ? { stop: false, nb } : { stop: false });
     }
     if (path === '/hook/link_done') {
       if (d.ids && d.exp && d.chat) {
@@ -3312,6 +3561,13 @@ async function dlSig(env, mfid, exp) {
   const data = new TextEncoder().encode(`dl:${env.BOT_TOKEN}:${mfid}:${exp}`);
   const hash = await crypto.subtle.digest('SHA-256', data);
   return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 20);
+}
+
+function b64urlEncode(s) {
+  const bytes = new TextEncoder().encode(String(s));
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function b64urlDecode(s) {
@@ -3557,7 +3813,7 @@ export function parseNbMagnetMessage(text) {
 // truncation flag (never silent).
 export function sanitizeAutoFilename(name) {
   let stem = String(name || '').trim()
-    .replace(/\.(mp4|mkv|mov|webm|avi|m4v|flv|ts|mpeg|mpg)$/i, '');
+    .replace(/\.(mp4|mkv|mov|webm|avi|m4v|flv|ts|mpeg|mpg|wmv|rmvb|3gp|txt|zip|rar)$/i, '');
   stem = stem
     .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_')
     .replace(/\s+/g, ' ')
@@ -3566,6 +3822,26 @@ export function sanitizeAutoFilename(name) {
   const truncated = stem.length > 200;
   if (truncated) stem = stem.slice(0, 200).trimEnd();
   return { name: stem + '.mp4', truncated };
+}
+
+// Manual «نام فیلم» follows the same Janfada naming template as
+// the auto name: '@Janfadaxxx <name>.mp4'. An existing prefix or
+// .mp4 is never duplicated, another extension becomes .mp4,
+// illegal filesystem chars are cleaned and the 200-char stem cap
+// + truncation flag match the auto path (sanitizeAutoFilename).
+export function normalizeManualFilename(input) {
+  let stem = String(input || '').trim()
+    .replace(/\.(mp4|mkv|mov|webm|avi|m4v|flv|ts|mpeg|mpg|wmv|rmvb|3gp|txt|zip|rar)$/i, '')
+    .trim();
+  stem = stem.replace(/^@janfadaxxx\b[\s_-]*/i, '').trim();
+  return sanitizeAutoFilename(stem ? `@Janfadaxxx ${stem}` : '@Janfadaxxx');
+}
+
+// Downloader extraction polling: fast early (typical landing
+// ~17-19s), backing off so a queued runner is not hammered.
+export function nbPollDelayMs(attempt) {
+  const delays = [2000, 2000, 3000, 3000, 4000, 5000, 5000, 6000, 8000, 8000];
+  return delays[Math.min(attempt, delays.length - 1)];
 }
 
 function magnetTitle(magnet, manualName) {
