@@ -317,6 +317,9 @@ export class BotDO {
           '• لینک صفحه‌ای که دکمه دانلود ندارد و فقط پخش می‌کند را با <code>/stream لینک</code> بفرستید؛ کیفیت‌ها با حجم (فقط بالای ۲۰ مگابایت) نمایش داده می‌شوند.\n\n' +
           '🧲 <b>تورنت:</b>\n' +
           '• لینک مگنت (<code>magnet:?...</code>) یا فایل <code>.torrent</code> بفرستید.\n\n' +
+          (this.isAdmin(uid)
+            ? '🤖 <b>اتوماسیون جانفدا:</b>\n• لینک NaughtyBlog + مگنت رو با هم توی <b>یه پیام</b> بفرست؛ اسم فیلم خودکار می‌شه و دانلود که تموم شد، پیش‌نمایش کامل با کاور و اطلاعات و هر چهار لینک خودش توی ربات پست‌ساز میاد.\n\n'
+            : '') +
           '🔗 <b>تبدیل فایل به لینک مستقیم:</b>\n' +
           `• هر فایلی (تا ۲ گیگابایت) بفرستید تا لینک مستقیم (${expStr}) بگیرید.\n\n` +
           (this.isAdmin(uid) ? '⚙️ پنل مدیریت: /admin' : ''),
@@ -418,6 +421,14 @@ export class BotDO {
         name_source: nbParsed.manualName ? 'manual' : 'auto',
       });
       this.state.waitUntil(this.extractNbMeta(p.id, nbParsed.nbUrl).catch((e) => console.error('nb extract', e)));
+      return;
+    }
+
+    if (nbParsed.nbUrl && !nbParsed.magnet && this.isAdmin(uid)) {
+      await tg(this.env, 'sendMessage', {
+        chat_id: chatId, parse_mode: 'HTML',
+        text: '🤖 لینک NaughtyBlog رو گرفتم؛ مگنت تورنت رو هم <b>همراه همون پیام</b> بفرست تا دانلود و اتوماسیون با هم شروع بشن و پیش‌نمایش کامل توی پست‌ساز بیاد.',
+      });
       return;
     }
 
@@ -1683,15 +1694,38 @@ export class BotDO {
       }
       this.saveAuto(rec);
     }
+    // Extraction landed after download+automation finished: re-send
+    // the draft so meta/cover (or the captcha state) merge into the
+    // preview already waiting in the post-maker. Post-maker dedupes
+    // by job_id and fills empty fields only.
+    for (const k of Object.keys(this.kv)) {
+      if (!k.startsWith('auto:')) continue;
+      const rec = this.getJSON(k, null);
+      if (!rec || rec.nb_pid !== pid || rec.status !== 'done' || !rec.links) continue;
+      await this.postDraft(rec).catch((e) =>
+        console.error('late draft re-post', e && e.message));
+    }
     if (error && found && chatId) {
       await tg(this.env, 'sendMessage', {
         chat_id: chatId, parse_mode: 'HTML',
         text: `⚠️ استخراج اطلاعات NaughtyBlog ناموفق بود (<code>${escHtml(error)}</code>)؛ ` +
-          'دانلود فیلم ادامه دارد، ولی اسم خودکار و اطلاعات پیش‌نویس از NaughtyBlog نیامد. ' +
-          'لینک NaughtyBlog نگه داشته شده تا اطلاعات را در پیش‌نویس دستی کامل کنی.',
+          'دانلود فیلم ادامه دارد، ولی اسم خودکار نیامد. ' +
+          'پیش‌نمایش توی ربات پست‌ساز با لینک‌ها میاد و دکمه‌ی «🔁 تلاش دوباره خواندن ناتی‌بلاگ» توی همون پیش‌نمایش هست.',
       }).catch(() => {});
     }
     // Neither panel/probe/job/record: Carter cancelled; drop silently.
+  }
+
+  // Draft payload for the post-maker. meta_status/meta_error always
+  // ride along for NB jobs so the preview can show waiting/captcha
+  // state instead of guessing.
+  async postDraft(rec) {
+    const draft = buildDraftPayload(rec);
+    return this.internalCall(
+      this.env.POST_BOT,
+      this.env.POST_BOT_URL || 'https://janfada-post-bot.r-danger7.workers.dev',
+      '/internal/draft',
+      draft);
   }
 
   async runAutomation(rec) {
@@ -1769,28 +1803,19 @@ export class BotDO {
         this.saveAuto(rec);
       }
 
-      const draft = {
-        job_id: rec.jobId,
-        links: rec.links,
-        // Post title is the film title, never the full auto filename.
-        title: (rec.meta && rec.meta.title) || o.title || '',
-      };
-      if (rec.film_key) draft.film_key = rec.film_key;
-      if (rec.nb_url) draft.nb_url = rec.nb_url;
-      if (rec.meta) draft.metadata = rec.meta;
-      await this.internalCall(
-        this.env.POST_BOT,
-        this.env.POST_BOT_URL || 'https://janfada-post-bot.r-danger7.workers.dev',
-        '/internal/draft',
-        draft);
+      await this.postDraft(rec);
 
       rec.status = 'done'; this.saveAuto(rec);
       await tg(this.env, 'sendMessage', {
         chat_id: rec.chatId, parse_mode: 'HTML',
         text: '🤖✅ <b>اتوماسیون جانفدا کامل شد</b>\n' +
           (rec.meta
-            ? 'هر ۴ خروجی به ترتیب توی کانال آرشیو ثبت شد، لینک‌ها با ربات اصلی ساخته شد و پیش‌نویس پست با اطلاعات NaughtyBlog توی ربات پست‌ساز آماده‌ست؛ فقط بررسی و تأییدش مونده 😈'
-            : 'هر ۴ خروجی به ترتیب توی کانال آرشیو ثبت شد، لینک‌ها با ربات اصلی ساخته شد و پیش‌نویس پست توی ربات پست‌ساز آماده‌ست؛ فقط کاور و اطلاعات فیلم مونده 😈'),
+            ? 'هر ۴ خروجی به ترتیب توی کانال آرشیو ثبت شد، لینک‌ها با ربات اصلی ساخته شد و پیش‌نمایش کامل پست با کاور و اطلاعات NaughtyBlog توی ربات پست‌ساز آماده‌ست؛ فقط ویرایش/سانسور و «✅ ثبت» مونده 😈'
+            : rec.nb_url && rec.meta_status === 'failed'
+              ? 'هر ۴ خروجی و لینک‌ها آماده‌ان و پیش‌نمایش توی ربات پست‌ساز اومده، ولی اطلاعات NaughtyBlog به‌خاطر کپچای سایت خونده نشد؛ توی همون پیش‌نمایش دکمه‌ی «🔁 تلاش دوباره» هست 😈'
+              : rec.nb_url
+                ? 'هر ۴ خروجی و لینک‌ها آماده‌ان و پیش‌نمایش توی ربات پست‌ساز اومده؛ اطلاعات NaughtyBlog هنوز در راهه و وقتی رسید خودش توی پیش‌نمایش می‌شینه 😈'
+                : 'هر ۴ خروجی به ترتیب توی کانال آرشیو ثبت شد، لینک‌ها با ربات اصلی ساخته شد و پیش‌نویس پست توی ربات پست‌ساز آماده‌ست؛ فقط کاور و اطلاعات فیلم مونده 😈'),
       }).catch(() => {});
       return rec;
     } catch (e) {
@@ -2142,6 +2167,24 @@ function mimeFor(name) {
 // tokens anywhere in the message; an existing '| name' suffix is the
 // manual name override. Magnet/NB tokens stop at '|' so 'magnet | name'
 // keeps working exactly as before.
+export function buildDraftPayload(rec) {
+  const o = rec.outputs || {};
+  const draft = {
+    job_id: rec.jobId,
+    links: rec.links,
+    // Post title is the film title, never the full auto filename.
+    title: (rec.meta && rec.meta.title) || o.title || '',
+  };
+  if (rec.film_key) draft.film_key = rec.film_key;
+  if (rec.nb_url) {
+    draft.nb_url = rec.nb_url;
+    draft.meta_status = rec.meta ? 'ok' : (rec.meta_status || 'extracting');
+    if (rec.meta_error) draft.meta_error = String(rec.meta_error).slice(0, 500);
+  }
+  if (rec.meta) draft.metadata = rec.meta;
+  return draft;
+}
+
 export function parseNbMagnetMessage(text) {
   const raw = String(text || '');
   const stripTrail = (t) => t.replace(/[)\]}>"'.,;:!?]+$/, '');

@@ -120,3 +120,41 @@ test('empty / illegal-only filename falls back safely', () => {
   assert.equal(sanitizeAutoFilename('').name, 'video.mp4');
   assert.equal(sanitizeAutoFilename('///').name, 'video.mp4');
 });
+
+// Downloader-only flow: draft payload carries meta state so the
+// post-maker preview can show waiting/captcha instead of guessing.
+import { buildDraftPayload } from '../worker.js';
+const LINKS = { screenshot: 's', teaser: 't', video: 'v', direct: 'd' };
+test('draft payload: meta ready -> ok + metadata + film_key', () => {
+  const d = buildDraftPayload({
+    jobId: 'j1', links: LINKS, nb_url: NB, film_key: 'fk',
+    meta: { title: 'Wild Ride' }, meta_status: 'ok', outputs: { title: 'torrent' },
+  });
+  assert.equal(d.meta_status, 'ok');
+  assert.equal(d.title, 'Wild Ride');
+  assert.equal(d.metadata.title, 'Wild Ride');
+  assert.equal(d.film_key, 'fk');
+});
+test('draft payload: extracting -> status extracting, no metadata', () => {
+  const d = buildDraftPayload({
+    jobId: 'j2', links: LINKS, nb_url: NB, film_key: null,
+    meta: null, meta_status: 'extracting', outputs: { title: 'torrent' },
+  });
+  assert.equal(d.meta_status, 'extracting');
+  assert.equal(d.metadata, undefined);
+  assert.equal(d.nb_url, NB);
+});
+test('draft payload: captcha failed -> status + error ride along', () => {
+  const d = buildDraftPayload({
+    jobId: 'j3', links: LINKS, nb_url: NB, film_key: 'fk',
+    meta: null, meta_status: 'failed', meta_error: 'کپچا', outputs: {},
+  });
+  assert.equal(d.meta_status, 'failed');
+  assert.equal(d.meta_error, 'کپچا');
+});
+test('draft payload: plain magnet (no NB) unchanged', () => {
+  const d = buildDraftPayload({ jobId: 'j4', links: LINKS, outputs: { title: 'T' } });
+  assert.equal(d.nb_url, undefined);
+  assert.equal(d.meta_status, undefined);
+  assert.equal(d.title, 'T');
+});
