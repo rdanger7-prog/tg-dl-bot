@@ -649,7 +649,7 @@ export class BotDO {
     let nbLine = '';
     if (p.nb_url) {
       if (p.meta_status === 'extracting') {
-        nbLine = '🔎 <b>NaughtyBlog:</b> در حال استخراج اطلاعات فیلم… (می‌توانی همین حالا دانلود را شروع کنی)\n';
+        nbLine = '🔎 <b>NaughtyBlog:</b> در حال خواندن اطلاعات فیلم… (اگه مسیر مستقیم جواب نده از مسیر دوم رانر خونده می‌شه، حدود یک دقیقه؛ می‌توانی همین حالا دانلود را شروع کنی)\n';
       } else if (p.meta_status === 'failed') {
         nbLine = `⚠️ <b>NaughtyBlog:</b> استخراج اطلاعات ناموفق بود${p.meta_error ? ` (<code>${escHtml(p.meta_error)}</code>)` : ''}؛ دانلود مگنت بدون اسم خودکار ادامه پیدا می‌کند و لینک NaughtyBlog برای پیش‌نویس نگه داشته می‌شود.\n`;
       } else if (p.meta_status === 'ok') {
@@ -1505,7 +1505,9 @@ export class BotDO {
       : await fetch(fallbackUrl.replace(/\/$/, '') + path, init);
     const j = await r.json().catch(() => ({}));
     if (!r.ok || j.ok === false) {
-      throw new Error(`${path} HTTP ${r.status}${j.error ? ' (' + j.error + ')' : ''}`);
+      const diag = Array.isArray(j.diag) && j.diag.length
+        ? ' — ' + j.diag.join(' | ').slice(0, 400) : '';
+      throw new Error(`${path} HTTP ${r.status}${j.error ? ' (' + j.error + ')' : ''}${diag}`);
     }
     return j;
   }
@@ -1540,21 +1542,38 @@ export class BotDO {
     let error = '';
     try {
       if (!this.env.AUTO_KEY) throw new Error('AUTO_KEY روی ورکر دانلودر تنظیم نشده است.');
-      const res = await this.internalCall(
-        this.env.POST_BOT,
-        this.env.POST_BOT_URL || 'https://janfada-post-bot.r-danger7.workers.dev',
-        '/internal/extract',
-        { nb_url: nbUrl },
-        { timeoutMs: 15000 });
-      result = {
-        film_key: res.film_key || null,
-        meta: res.meta ? JSON.parse(JSON.stringify(res.meta)) : null,
-      };
-      if (!result.meta && !result.film_key) throw new Error('پاسخ استخراج خالی بود');
+      // Worker fast path can 403/429 on NaughtyBlog; post-maker then
+      // runs a GitHub-runner extraction (~1 min) and answers pending.
+      // Poll until meta lands; panel stays usable meanwhile and a
+      // manual rename always wins (applyExtractResult).
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const res = await this.internalCall(
+          this.env.POST_BOT,
+          this.env.POST_BOT_URL || 'https://janfada-post-bot.r-danger7.workers.dev',
+          '/internal/extract',
+          { nb_url: nbUrl },
+          { timeoutMs: 30000 });
+        if (res.pending) {
+          if (attempt === 11) {
+            throw new Error('استخراج رانر ناتی‌بلاگ بیش از حد طول کشید؛ '
+              + (Array.isArray(res.diag) ? res.diag.join(' | ').slice(0, 300) : ''));
+          }
+          await new Promise((r) => setTimeout(r, 15000));
+          continue;
+        }
+        result = {
+          film_key: res.film_key || null,
+          meta: res.meta ? JSON.parse(JSON.stringify(res.meta)) : null,
+        };
+        break;
+      }
+      if (!result || (!result.meta && !result.film_key)) {
+        throw new Error('پاسخ استخراج خالی بود');
+      }
     } catch (e) {
       error = (e && (e.name === 'TimeoutError' || e.name === 'AbortError'))
-        ? 'مهلت ۱۵ ثانیه‌ای استخراج تمام شد'
-        : String((e && e.message) || e).slice(0, 300);
+        ? 'مهلت استخراج تمام شد'
+        : String((e && e.message) || e).slice(0, 500);
     }
     await this.applyExtractResult(pid, result, error);
   }
