@@ -2747,6 +2747,10 @@ export class BotDO {
       return { ok: false, error: 'استخراج file_id فیلم از پیام ذخیره‌شده ناموفق بود: ' + (fwd.description || 'پیام فیلم پیدا نشد (شاید حذف شده باشد)') };
     }
     o.video_file_id = fid;
+    const fsize = Math.floor(Number(
+      (fwd.result.video && fwd.result.video.file_size) ||
+      (fwd.result.document && fwd.result.document.file_size) || 0));
+    if (fsize > 0 && !o.video_size) o.video_size = fsize;
     rec.outputs = o;
     this.saveAuto(rec);
     return { ok: true, file_id: fid };
@@ -3847,6 +3851,9 @@ export function buildDraftPayload(rec) {
     if (rec.meta_error) draft.meta_error = String(rec.meta_error).slice(0, 500);
   }
   if (rec.meta) draft.metadata = rec.meta;
+  // Film size (bytes) for the post caption «📦 Size | حجم: 450MB».
+  const videoSize = Math.floor(Number(o.video_size) || 0);
+  if (videoSize > 0 && videoSize <= 20000000000) draft.file_size = videoSize;
   return draft;
 }
 

@@ -103,6 +103,21 @@ def human_size(n):
         n /= 1024
 
 
+def video_file_size(msg, fpath=None):
+    """Authoritative film size in bytes: Telegram's file_size on the
+    sent video, else the local file. 0 when unknown (never guessed)."""
+    try:
+        n = int(getattr(getattr(msg, "video", None), "file_size", 0) or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if n > 0:
+        return n
+    try:
+        return int(Path(fpath).stat().st_size) if fpath else 0
+    except OSError:
+        return 0
+
+
 def fmt_time(sec):
     sec = max(0, int(sec or 0))
     h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
@@ -2952,6 +2967,7 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                     OUTPUTS_CURRENT.update({
                         "video_msg_id": getattr(video_msg, "id", None),
                         "video_file_id": getattr(getattr(video_msg, "video", None), "file_id", None),
+                        "video_size": video_file_size(video_msg, fpath),
                         "title": display_name,
                         "sent_title": sent_title,
                         "screenshot_caption": screenshot_caption,
@@ -3011,6 +3027,7 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                         "teaser_file_id": getattr(getattr(teaser_msg, "video", None), "file_id", None) or prev_outputs.get("teaser_file_id"),
                         "video_msg_id": getattr(video_msg, "id", None),
                         "video_file_id": getattr(getattr(video_msg, "video", None), "file_id", None),
+                        "video_size": video_file_size(video_msg, fpath),
                         "direct_url": (direct_info or {}).get("direct_url"),
                         "direct_msg_id": (direct_info or {}).get("direct_msg_id"),
                         "direct_msg_error": (direct_info or {}).get("direct_msg_error"),
@@ -3096,7 +3113,7 @@ async def run_fixout(job, store_chat="", link_hours=24):
         info = probe_video(fpath)
         info["size"] = fpath.stat().st_size
         display_name = fpath.stem
-        outputs = {"fix_key": key}
+        outputs = {"fix_key": key, "video_size": int(info["size"])}
         if key == "screenshot":
             prog_set(job, key, "active", "در حال ساخت فریم‌های تامبنیل ۳۰تایی",
                      0, detail="", hb=True)

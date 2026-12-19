@@ -158,6 +158,19 @@ test('draft payload: plain magnet (no NB) unchanged', () => {
   assert.equal(d.meta_status, undefined);
   assert.equal(d.title, 'T');
 });
+test('draft payload: film size rides along for caption, omitted when unknown', () => {
+  const MB = 1024 * 1024;
+  const d = buildDraftPayload({ jobId: 'j5', links: LINKS,
+    outputs: { title: 'T', video_size: 450 * MB } });
+  assert.equal(d.file_size, 450 * MB);
+  const big = buildDraftPayload({ jobId: 'j6', links: LINKS,
+    outputs: { title: 'T', video_size: 1285 * MB } });
+  assert.equal(big.file_size, 1285 * MB);
+  for (const outputs of [{ title: 'T' }, { title: 'T', video_size: 0 },
+    { title: 'T', video_size: 'x' }, { title: 'T', video_size: 99999999999 }]) {
+    assert.equal(buildDraftPayload({ jobId: 'j7', links: LINKS, outputs }).file_size, undefined);
+  }
+});
 
 // ---- Direct-link message self-heal (stuck record auto:bcde440bc2ac) ----
 // Runner sendMessage failed silently: direct_url stored, direct_msg_id
