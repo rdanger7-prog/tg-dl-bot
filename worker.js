@@ -1079,7 +1079,7 @@ export class BotDO {
     const magnet = String(body.magnet || '');
     const direct = String(body.direct_url || '');
     if (!/naughtyblog\./i.test(nbUrl) || (!/^magnet:\?/i.test(magnet)
-        && !/^https:\/\/\S+$/i.test(direct))) {
+        && (!!magnet || !isIntakeMediaUrl(direct)))) {
       return json({ ok: false, error: 'bad_intake' }, 400);
     }
     const chatId = Number(this.env.ADMIN_ID || uid);
@@ -4007,4 +4007,17 @@ async function tg(env, method, body) {
     body: JSON.stringify(body),
   });
   return r.json().catch(() => ({ ok: false }));
+}
+
+function isIntakeMediaUrl(raw) {
+  // Validate only. Pass the original path, port and signed query to the runner.
+  if (!/^https?:\/\/[^/\s?#]+/i.test(raw) || /[\s\\\x00-\x1f\x7f]/.test(raw)) return false;
+  try {
+    const u = new URL(raw);
+    if (!u.hostname || u.username || u.password) return false;
+    if (u.protocol === 'https:') return true;
+    const name = u.hostname.replace(/\.$/, '');
+    return u.protocol === 'http:' && name.includes('.') && /^[a-z0-9.-]+$/.test(name)
+      && !/(?:^|\.)(?:localhost|local|internal|lan|home|arpa|\d+)$/.test(name);
+  } catch { return false; }
 }
