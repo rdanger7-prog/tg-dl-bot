@@ -2968,6 +2968,7 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                         "video_msg_id": getattr(video_msg, "id", None),
                         "video_file_id": getattr(getattr(video_msg, "video", None), "file_id", None),
                         "video_size": video_file_size(video_msg, fpath),
+                        "video_duration": int(info["duration"] or 0),
                         "title": display_name,
                         "sent_title": sent_title,
                         "screenshot_caption": screenshot_caption,
@@ -3028,6 +3029,7 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                         "video_msg_id": getattr(video_msg, "id", None),
                         "video_file_id": getattr(getattr(video_msg, "video", None), "file_id", None),
                         "video_size": video_file_size(video_msg, fpath),
+                        "video_duration": int(info["duration"] or 0),
                         "direct_url": (direct_info or {}).get("direct_url"),
                         "direct_msg_id": (direct_info or {}).get("direct_msg_id"),
                         "direct_msg_error": (direct_info or {}).get("direct_msg_error"),
@@ -3113,7 +3115,8 @@ async def run_fixout(job, store_chat="", link_hours=24):
         info = probe_video(fpath)
         info["size"] = fpath.stat().st_size
         display_name = fpath.stem
-        outputs = {"fix_key": key, "video_size": int(info["size"])}
+        outputs = {"fix_key": key, "video_size": int(info["size"]),
+                   "video_duration": int(info["duration"] or 0)}
         if key == "screenshot":
             prog_set(job, key, "active", "در حال ساخت فریم‌های تامبنیل ۳۰تایی",
                      0, detail="", hb=True)
