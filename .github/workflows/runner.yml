@@ -27,16 +27,23 @@ jobs:
       # System tools and Python deps install in parallel, and only the
       # packages this job kind actually needs (yt-dlp / telethon are heavy).
       - name: Install tools & Python dependencies (parallel)
+        # A hung apt/pip mirror must fail fast with a visible log instead
+        # of leaving the bot on "preparing server" (2026-12-23: 8+ min).
+        timeout-minutes: 6
         env:
           KIND: ${{ github.event.client_payload.kind }}
         run: |
+          echo "install start $(date -u +%H:%M:%S) kind=$KIND"
+          APT_OPTS="-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
           (
             pkgs="fonts-vazirmatn"
             command -v aria2 >/dev/null || pkgs="$pkgs aria2"
             command -v ffmpeg >/dev/null || pkgs="$pkgs ffmpeg"
-            sudo apt-get install -y -qq --no-install-recommends $pkgs \
-              || (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $pkgs) \
-              || sudo apt-get install -y -qq --no-install-recommends aria2 ffmpeg fonts-dejavu-core
+            echo "apt pkgs: $pkgs"
+            sudo apt-get $APT_OPTS install -y -q --no-install-recommends $pkgs \
+              || (sudo apt-get $APT_OPTS update -q && sudo apt-get $APT_OPTS install -y -q --no-install-recommends $pkgs) \
+              || sudo apt-get $APT_OPTS install -y -q --no-install-recommends aria2 ffmpeg fonts-dejavu-core
+            echo "apt done $(date -u +%H:%M:%S)"
           ) &
           APT_PID=$!
           pip_pkgs="pyrofork tgcrypto pillow arabic-reshaper python-bidi requests"
@@ -45,7 +52,9 @@ jobs:
             sprobe|st) pip_pkgs="$pip_pkgs yt-dlp[default,curl-cffi] playwright" ;;
             tolink) pip_pkgs="$pip_pkgs telethon" ;;
           esac
-          python3 -m pip install -q $pip_pkgs
+          echo "pip pkgs: $pip_pkgs"
+          python3 -m pip install -q --timeout 20 --retries 2 $pip_pkgs
+          echo "pip done $(date -u +%H:%M:%S)"
           # Stream analysis needs a hidden browser; Chrome is preinstalled on
           # GitHub runners, only fetch Playwright Chromium when it is missing.
           if [ "$KIND" = "sprobe" ] || [ "$KIND" = "st" ]; then
@@ -54,6 +63,7 @@ jobs:
             fi
           fi
           wait $APT_PID
+          echo "install done $(date -u +%H:%M:%S)"
 
       - name: Run downloader
         env:
