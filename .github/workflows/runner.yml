@@ -36,14 +36,34 @@ jobs:
           echo "install start $(date -u +%H:%M:%S) kind=$KIND"
           APT_OPTS="-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
           (
-            pkgs="fonts-vazirmatn"
+            # Vazirmatn for intro/outro rendering: fetch the TTFs directly
+            # (fast) instead of apt fonts-vazirmatn, whose slow mirror stalled
+            # installs (run #146). Verify the files exist before using them;
+            # only if the download truly fails, fall back (never fail the job).
+            mkdir -p ~/.fonts
+            font_base="https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf"
+            if curl -fsSL --max-time 30 --retry 2 -o ~/.fonts/Vazirmatn-Regular.ttf "$font_base/Vazirmatn-Regular.ttf" \
+               && curl -fsSL --max-time 30 --retry 2 -o ~/.fonts/Vazirmatn-Bold.ttf "$font_base/Vazirmatn-Bold.ttf" \
+               && test -s ~/.fonts/Vazirmatn-Regular.ttf \
+               && test -s ~/.fonts/Vazirmatn-Bold.ttf; then
+              if command -v fc-cache >/dev/null; then fc-cache -f ~/.fonts >/dev/null 2>&1 || true; fi
+              echo "Vazirmatn installed:"
+              ls -l ~/.fonts/Vazirmatn-Regular.ttf ~/.fonts/Vazirmatn-Bold.ttf
+              if command -v fc-list >/dev/null; then fc-list | grep -i vazirmatn || true; fi
+            else
+              echo "::warning::Vazirmatn download failed; continuing with fallback font"
+            fi
+            pkgs=""
             command -v aria2 >/dev/null || pkgs="$pkgs aria2"
             command -v ffmpeg >/dev/null || pkgs="$pkgs ffmpeg"
-            echo "apt pkgs: $pkgs"
-            sudo apt-get $APT_OPTS install -y -q --no-install-recommends $pkgs \
-              || (sudo apt-get $APT_OPTS update -q && sudo apt-get $APT_OPTS install -y -q --no-install-recommends $pkgs) \
-              || sudo apt-get $APT_OPTS install -y -q --no-install-recommends aria2 ffmpeg fonts-dejavu-core
-            echo "apt done $(date -u +%H:%M:%S)"
+            if [ -n "$pkgs" ]; then
+              echo "apt pkgs:$pkgs"
+              sudo apt-get $APT_OPTS install -y -q --no-install-recommends $pkgs \
+                || (sudo apt-get $APT_OPTS update -q && sudo apt-get $APT_OPTS install -y -q --no-install-recommends $pkgs)
+            else
+              echo "aria2/ffmpeg already present; skipping apt"
+            fi
+            echo "apt/font done $(date -u +%H:%M:%S)"
           ) &
           APT_PID=$!
           pip_pkgs="pyrofork tgcrypto pillow arabic-reshaper python-bidi requests"
@@ -53,7 +73,7 @@ jobs:
             tolink) pip_pkgs="$pip_pkgs telethon" ;;
           esac
           echo "pip pkgs: $pip_pkgs"
-          python3 -m pip install -q --timeout 20 --retries 2 $pip_pkgs
+          python3 -m pip install -q --prefer-binary --timeout 20 --retries 2 $pip_pkgs
           echo "pip done $(date -u +%H:%M:%S)"
           # Stream analysis needs a hidden browser; Chrome is preinstalled on
           # GitHub runners, only fetch Playwright Chromium when it is missing.
