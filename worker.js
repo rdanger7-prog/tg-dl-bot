@@ -2750,7 +2750,7 @@ export class BotDO {
     const fsize = Math.floor(Number(
       (fwd.result.video && fwd.result.video.file_size) ||
       (fwd.result.document && fwd.result.document.file_size) || 0));
-    if (fsize > 0 && !o.video_size) o.video_size = fsize;
+    if (fsize > 0 && !o.video_size) o.video_size = fsize; const fdur = Math.round(Number(fwd.result.video && fwd.result.video.duration) || 0); if (fdur > 0 && !o.video_duration) o.video_duration = fdur;
     rec.outputs = o;
     this.saveAuto(rec);
     return { ok: true, file_id: fid };
@@ -3853,7 +3853,7 @@ export function buildDraftPayload(rec) {
   if (rec.meta) draft.metadata = rec.meta;
   // Film size (bytes) for the post caption «📦 Size | حجم: 450MB».
   const videoSize = Math.floor(Number(o.video_size) || 0);
-  if (videoSize > 0 && videoSize <= 20000000000) draft.file_size = videoSize;
+  if (videoSize > 0 && videoSize <= 20000000000) draft.file_size = videoSize; const filmSeconds = Math.round(Number(o.video_duration) || Number(o.file_duration) || 0); if (filmSeconds > 0 && filmSeconds <= 604800) draft.file_duration = filmSeconds;
   return draft;
 }
 
