@@ -1,0 +1,25 @@
+name: Offline archive link tests
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate runner and exercise stored output repair
+        run: |
+          python3 -m py_compile runner/bot_runner.py
+          python3 -B - <<'PY'
+          import socket, unittest
+          def offline(*args, **kwargs):
+              raise AssertionError('Network disabled for tests')
+          socket.socket.connect = offline
+          suite = unittest.defaultTestLoader.discover('tests', pattern='test_runner*.py')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          print('Tests', result.testsRun)
+          raise SystemExit(0 if result.testsRun and result.wasSuccessful() else 1)
+          PY
