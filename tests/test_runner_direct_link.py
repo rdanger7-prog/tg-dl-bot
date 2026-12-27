@@ -288,7 +288,7 @@ class DirectLinkChunkProgressTests(unittest.TestCase):
             return {"file_path": f"path/{seq[0]}"}
 
         ns = {
-            "math": _math, "CHUNK": 10, "Path": _Path, "ThreadPoolExecutor": _TPE,
+            "math": _math, "CHUNK": 10, "MiB": 1, "Path": _Path, "ThreadPoolExecutor": _TPE,
             "bot_call": fake_bot_call, "human_size": lambda n: f"{n} B",
             "send_direct_link_message": lambda chat, text, link: (900, None),
             "hook": lambda path, body: True,
@@ -297,10 +297,17 @@ class DirectLinkChunkProgressTests(unittest.TestCase):
             "json": _json, "html": _html, "time": time_mod,
             "urllib": type("U", (), {"parse": _urlparse}),
         }
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SRC), "exec"), ns)
+        build = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_build_direct')
+        exec(compile(ast.Module(body=[fn, build], type_ignores=[]), str(SRC), "exec"), ns)
         with _tempfile.TemporaryDirectory() as tmp:
             fpath = _Path(tmp) / "film.mp4"
             fpath.write_bytes(b"x" * 25)  # 3 chunks of 10
+            import threading
+            stop = threading.Event()
+            stop.set()
+            with self.assertRaises(RuntimeError):
+                ns['_build_direct']({'chat_id': 777}, fpath, '-100999', 0, None, None, stop)
+            self.assertEqual(seq[0], 0)
             pcts = []
             info = ns["make_download_link"](
                 {"chat_id": 777}, fpath, "-100999", 0,
