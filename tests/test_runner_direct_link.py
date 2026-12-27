@@ -137,7 +137,7 @@ def load_fixout(tmp):
         async def send_video(self, **kw):
             return FakeMsg()
 
-    def fake_make_download_link(job, fpath, store, hours, diagnostics=None, on_progress=None):
+    async def fake_make_download_link(app, job, fpath, store, hours, diagnostics=None, on_progress=None):
         calls["make_download_link"].append(str(fpath))
         return {"direct_url": "https://dl.example/x.mp4",
                 "direct_msg_id": 556, "direct_msg_error": None}
@@ -160,7 +160,7 @@ def load_fixout(tmp):
         "fmt_ts": lambda s: "01:00", "human_size": lambda n: "1 MB",
         "make_contact_sheet": fake_sheet,
         "make_teaser": lambda p, info: None,
-        "make_download_link": fake_make_download_link,
+        "direct_via_client": fake_make_download_link,
     }
     exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SRC), "exec"), ns)
     return ns["run_fixout"], calls
@@ -321,6 +321,24 @@ class DirectLinkChunkProgressTests(unittest.TestCase):
             self.assertEqual(pcts[-1], 100.0)
             self.assertTrue(info["direct_url"].startswith("https://dl.example/dl/"))
             self.assertEqual(info["direct_msg_id"], 900)
+
+
+class ClientUpload(unittest.TestCase):
+    def test_client_bridge(self):
+        from types import SimpleNamespace
+        fn = next(n for n in ast.parse(SRC.read_text()).body if getattr(n, 'name', '') == 'direct_via_client')
+        def build(*args, sender):
+            return sender('sendDocument', {}, {'document': ('0000.bin', b'abc', 'application/octet-stream')})
+        async def send_document(**kw):
+            self.assertEqual(kw['chat_id'], -100999)
+            self.assertTrue(kw['disable_notification'])
+            self.assertEqual(kw['document'].read(), b'abc')
+            return SimpleNamespace(id=12, document=SimpleNamespace(file_id='fid', file_size=3))
+        ns = {'make_download_link': build}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), 'bridge', 'exec'), ns)
+        result = asyncio.run(ns['direct_via_client'](SimpleNamespace(send_document=send_document), {}, 'film', '-100999', 0))
+        self.assertEqual(result['document']['file_id'], 'fid')
+        self.assertEqual(result['message_id'], 12)
 
 
 if __name__ == "__main__":
