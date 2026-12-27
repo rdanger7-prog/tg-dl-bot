@@ -2414,7 +2414,36 @@ def send_direct_link_message(chat_id, text, link, post=None, sleep=None, token=N
     return None, last_err
 
 
-def make_download_link(job, fpath: Path, store_chat, link_hours, diagnostics=None, on_progress=None):
+async def direct_via_client(app, job, fpath, store_chat, link_hours, **kwargs):
+    import asyncio, io
+    loop = asyncio.get_running_loop()
+    target = int(store_chat) if str(store_chat).lstrip('-').isdigit() else store_chat
+    async def upload(name, data):
+        buf = io.BytesIO(data)
+        buf.name = name
+        m = await app.send_document(chat_id=target, document=buf, file_name=name,
+                                    force_document=True, disable_notification=True)
+        if not m or not m.document or m.document.file_size != len(data):
+            raise RuntimeError('Archive size mismatch')
+        return {'message_id': m.id, 'document': {'file_id': m.document.file_id, 'file_size': len(data)}}
+    def send(method, fields, files):
+        name, data, _ = files['document']
+        for attempt in range(3):
+            future = asyncio.run_coroutine_threadsafe(upload(name, data), loop)
+            try:
+                return future.result(timeout=150)
+            except Exception as exc:
+                future.cancel()
+                if type(exc).__name__ in ('PeerIdInvalid', 'ChannelInvalid', 'ChatIdInvalid'):
+                    return bot_call(method, fields, files, tries=1)
+                delay = int(getattr(exc, 'value', 0) or 0) if type(exc).__name__ == 'FloodWait' else 3
+                if attempt == 2 or delay > 120:
+                    raise RuntimeError('Telegram archive upload: ' + type(exc).__name__) from None
+                time.sleep(delay + 1)
+    return await asyncio.to_thread(make_download_link, job, fpath, store_chat, link_hours, sender=send, **kwargs)
+
+
+def make_download_link(job, fpath: Path, store_chat, link_hours, diagnostics=None, on_progress=None, sender=None):
     """Keep the worker lease alive even when Telegram is slow to accept a part."""
     import threading
     if not store_chat:
@@ -2428,13 +2457,13 @@ def make_download_link(job, fpath: Path, store_chat, link_hours, diagnostics=Non
     thread = threading.Thread(target=pulse, daemon=True)
     thread.start()
     try:
-        return _build_direct(job, fpath, store_chat, link_hours, diagnostics, on_progress, cancelled)
+        return _build_direct(job, fpath, store_chat, link_hours, diagnostics, on_progress, cancelled, sender)
     finally:
         finished.set()
         thread.join(timeout=27)
 
 
-def _build_direct(job, fpath, store_chat, link_hours, diagnostics, on_progress, cancelled):
+def _build_direct(job, fpath, store_chat, link_hours, diagnostics, on_progress, cancelled, sender=None):
     def ensure_active():
         if cancelled.is_set():
             raise RuntimeError('ساخت لینک متوقف شده است.')
@@ -2450,7 +2479,7 @@ def _build_direct(job, fpath, store_chat, link_hours, diagnostics, on_progress, 
             data = fh.read(part_size)
         if len(data) != min(part_size, size - i * part_size):
             raise RuntimeError("Incomplete chunk read")
-        m = bot_call("sendDocument",
+        m = (sender or bot_call)("sendDocument",
                      {"chat_id": store_chat, "disable_notification": "true",
                       "disable_content_type_detection": "true"},
                      {"document": (f"{i:04d}.bin", data, "application/octet-stream")})
@@ -2460,7 +2489,13 @@ def _build_direct(job, fpath, store_chat, link_hours, diagnostics, on_progress, 
     with ThreadPoolExecutor(2) as pool:
         futures = [pool.submit(send_chunk, i) for i in range(n)]
         for done_n, fut in enumerate(_as_completed(futures), 1):
-            fut.result()
+            try:
+                fut.result()
+            except Exception:
+                cancelled.set()
+                for pending in futures:
+                    pending.cancel()
+                raise
             if on_progress:
                 on_progress(done_n * 100.0 / n)
     with ThreadPoolExecutor(3) as gpool:
@@ -3019,7 +3054,7 @@ async def upload_media(job, files, store_chat="", link_hours=24):
                             prog_set(job, "direct", "active",
                                      "در حال آپلود تکه‌های لینک مستقیم", 0,
                                      detail="", hb=True)
-                            direct_info = make_download_link(
+                            direct_info = await direct_via_client(app,
                                 job, fpath, store_chat, link_hours,
                                 diagnostics=diagnostics,
                                 on_progress=lambda pct: prog_set(
@@ -3185,7 +3220,7 @@ async def run_fixout(job, store_chat="", link_hours=24):
             prog_set(job, key, "active", "در حال آپلود تکه‌های لینک مستقیم",
                      0, detail="", hb=True)
             diagnostics = []
-            direct_info = make_download_link(
+            direct_info = await direct_via_client(app,
                 job, fpath, store_chat, link_hours, diagnostics=diagnostics,
                 on_progress=lambda pct: prog_set(
                     job, key, "active", "در حال آپلود تکه‌های لینک مستقیم",
