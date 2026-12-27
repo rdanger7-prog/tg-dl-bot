@@ -1078,8 +1078,16 @@ export class BotDO {
     const nbUrl = String(body.nb_url || '');
     const magnet = String(body.magnet || '');
     const direct = String(body.direct_url || '');
-    if (!/naughtyblog\./i.test(nbUrl) || (!/^magnet:\?/i.test(magnet)
-        && (!!magnet || !isIntakeMediaUrl(direct)))) {
+    const torrentFileId = String(body.torrent_file_id || '');
+    const filmKey = /^[A-Za-z0-9_-]{1,64}$/.test(String(body.film_key || ''))
+      ? String(body.film_key) : '';
+    // Manual posts have no NaughtyBlog url (nb_url=''); their stable
+    // film_key is the identity and the merge key for the 4 links.
+    const hasIdentity = /naughtyblog\./i.test(nbUrl) || !!filmKey;
+    const hasSource = /^magnet:\?/i.test(magnet)
+      || (!magnet && isIntakeMediaUrl(direct))
+      || (!magnet && !direct && /^[A-Za-z0-9_-]{10,200}$/.test(torrentFileId));
+    if (!hasIdentity || !hasSource) {
       return json({ ok: false, error: 'bad_intake' }, 400);
     }
     const chatId = Number(this.env.ADMIN_ID || uid);
@@ -1090,21 +1098,21 @@ export class BotDO {
     const preFilename = String(body.filename || '').trim();
     const preMeta = (body.metadata && typeof body.metadata === 'object')
       ? body.metadata : null;
-    if (!preFilename) {
+    if (!preFilename && nbUrl) {
       this.state.waitUntil(this.extractNbMeta(pid, nbUrl)
         .catch((e) => console.error('brain intake extract', e)));
     }
     const p = await this.createOptPanel({
       id: pid, uid, chat_id: chatId,
-      kind: magnet ? 'tr' : 'dl', url: magnet || direct,
+      kind: (magnet || torrentFileId) ? 'tr' : 'dl', url: magnet || direct,
+      torrent_file_id: torrentFileId,
       title: String(body.title || '').slice(0, 180)
         || magnetTitle(magnet, ''),
       custom_name: preFilename
         ? sanitizeAutoFilename(preFilename).name : '',
       nb_url: nbUrl,
-      film_key: /^[A-Za-z0-9_-]{1,64}$/.test(String(body.film_key || ''))
-        ? String(body.film_key) : null,
-      meta: preMeta, meta_status: preFilename ? 'ok' : 'extracting',
+      film_key: filmKey || null,
+      meta: preMeta, meta_status: (preFilename || !nbUrl) ? 'ok' : 'extracting',
       name_source: 'auto',
     });
     const gate = await this.ensureDupGate(p);
