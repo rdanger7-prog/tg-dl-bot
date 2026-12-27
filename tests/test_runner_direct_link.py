@@ -312,6 +312,10 @@ class DirectLinkChunkProgressTests(unittest.TestCase):
             info = ns["make_download_link"](
                 {"chat_id": 777}, fpath, "-100999", 0,
                 on_progress=pcts.append)
+            self.assertEqual(pcts, [25.0, 50.0, 75.0, 100.0])  # adaptive 8-byte parts
+            ns['MiB'] = 2  # 10-byte cap now applies
+            pcts.clear()
+            info = ns['make_download_link']({'chat_id': 777}, fpath, '-100999', 0, on_progress=pcts.append)
             self.assertEqual(len(pcts), 3)
             self.assertAlmostEqual(pcts[0], 100 / 3)
             self.assertEqual(pcts[-1], 100.0)
