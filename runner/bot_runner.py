@@ -80,7 +80,7 @@ def bot_call(method, data=None, files=None, tries=5):
     last = ""
     for _ in range(tries):
         try:
-            r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=(30, 600))
+            r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=(180 if files and method == "sendDocument" else 30, 600))
             j = r.json()
             if j.get("ok"):
                 return j["result"]
@@ -90,7 +90,7 @@ def bot_call(method, data=None, files=None, tries=5):
                 time.sleep(retry + 1)
                 continue
         except Exception as e:
-            last = str(e)[:200]
+            last = type(e).__name__ + (" (timeout)" if "timed out" in str(e).lower() else "")
         time.sleep(3)
     raise RuntimeError(f"Telegram {method} failed: {last}")
 
@@ -2415,18 +2415,41 @@ def send_direct_link_message(chat_id, text, link, post=None, sleep=None, token=N
 
 
 def make_download_link(job, fpath: Path, store_chat, link_hours, diagnostics=None, on_progress=None):
-    """Chunk-upload the finished film to the store channel and send a direct link.
-    Returns {"direct_url", "direct_msg_id", "direct_msg_error"} for
-    Janfada automation, else None."""
+    """Keep the worker lease alive even when Telegram is slow to accept a part."""
+    import threading
     if not store_chat:
         return None
+    finished, cancelled = threading.Event(), threading.Event()
+    def pulse():
+        while not finished.wait(35):
+            if hook('/hook/hb', {'status': 'uploading'}).get('stop'):
+                cancelled.set()
+                return
+    thread = threading.Thread(target=pulse, daemon=True)
+    thread.start()
+    try:
+        return _build_direct(job, fpath, store_chat, link_hours, diagnostics, on_progress, cancelled)
+    finally:
+        finished.set()
+        thread.join(timeout=27)
+
+
+def _build_direct(job, fpath, store_chat, link_hours, diagnostics, on_progress, cancelled):
+    def ensure_active():
+        if cancelled.is_set():
+            raise RuntimeError('ساخت لینک متوقف شده است.')
     size = fpath.stat().st_size
-    n = max(1, math.ceil(size / CHUNK))
+    # Keep manifest reads within the existing Worker range budget where possible.
+    part_size = min(CHUNK, max(8, math.ceil(size / (36 * MiB))) * MiB)
+    n = max(1, math.ceil(size / part_size))
     out = [None] * n
     def send_chunk(i):
+        ensure_active()
         with open(fpath, "rb") as fh:
-            fh.seek(i * CHUNK)
-            data = fh.read(CHUNK)
+            fh.seek(i * part_size)
+            data = fh.read(part_size)
+        if len(data) != min(part_size, size - i * part_size):
+            raise RuntimeError("Incomplete chunk read")
         m = bot_call("sendDocument",
                      {"chat_id": store_chat, "disable_notification": "true",
                       "disable_content_type_detection": "true"},
@@ -2434,19 +2457,20 @@ def make_download_link(job, fpath: Path, store_chat, link_hours, diagnostics=Non
         out[i] = (m["document"]["file_id"], m["message_id"], m["document"].get("file_size") or len(data))
     # Real percentage: chunks actually uploaded / total chunks.
     from concurrent.futures import as_completed as _as_completed
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(2) as pool:
         futures = [pool.submit(send_chunk, i) for i in range(n)]
         for done_n, fut in enumerate(_as_completed(futures), 1):
             fut.result()
             if on_progress:
                 on_progress(done_n * 100.0 / n)
-    with ThreadPoolExecutor(8) as gpool:
+    with ThreadPoolExecutor(3) as gpool:
         paths = list(gpool.map(lambda c: bot_call("getFile", {"file_id": c[0]})["file_path"], out))
     hrs = int(link_hours)
     exp = NEVER_SEC if hrs == 0 else int(time.time() + hrs * 3600)
     exp_line = "" if hrs == 0 else f"⏳ اعتبار لینک: <code>{hrs} ساعت (حذف خودکار)</code>\n"
-    manifest = {"v": 1, "n": fpath.name, "s": size, "c": CHUNK, "e": exp,
+    manifest = {"v": 1, "n": fpath.name, "s": size, "c": part_size, "e": exp,
                 "p": [[p, c[0], c[2]] for p, c in zip(paths, out)]}
+    ensure_active()
     mres = bot_call("sendDocument",
                     {"chat_id": store_chat, "disable_notification": "true",
                      "disable_content_type_detection": "true"},
@@ -2454,6 +2478,7 @@ def make_download_link(job, fpath: Path, store_chat, link_hours, diagnostics=Non
     mfid = mres["document"]["file_id"]
     mpath = bot_call("getFile", {"file_id": mfid})["file_path"]
     link = f"{BASE}/dl/{exp}/{dl_sig(mfid, exp)}/{mfid}/{b64url(mpath)}/{urllib.parse.quote(fpath.name)}"
+    ensure_active()
     direct_msg_id, direct_msg_error = send_direct_link_message(
         job["chat_id"],
         (f"🔗 <b>لینک دانلود مستقیم فیلم آماده شد!</b>\n\n"
