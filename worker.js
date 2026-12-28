@@ -13,6 +13,8 @@
 //   AI          Workers AI binding (free tier only; auto Persian subtitles)
 
 const GH_API = 'https://api.github.com';
+const DL_PUBLIC_BASE = 'https://dl.janfadaxxx.fun'; // public direct-link host (custom domain on this Worker)
+function dlPublicUrl(u) { try { const x = new URL(u); if ((x.host === 'tg-dl-bot.r-danger7.workers.dev' || x.host === 'dl.janfadaxxx.fun') && x.pathname.startsWith('/dl/')) return DL_PUBLIC_BASE + x.pathname + x.search; } catch {} return u; }
 const ACTIVE = ['starting', 'downloading', 'uploading'];
 const START_TIMEOUT = 15 * 60 * 1000;
 const HB_TIMEOUT = 5 * 60 * 1000;
@@ -2682,7 +2684,7 @@ export class BotDO {
     if (!mr.ok) return null;
     const manifest = await mr.json().catch(() => null);
     if (!manifest || !Array.isArray(manifest.p)) return null;
-    if (manifest.n === newName) return directUrl;
+    if (manifest.n === newName) return dlPublicUrl(directUrl);
     manifest.n = newName;
     const form = new FormData();
     form.append('chat_id', String(store));
@@ -2700,7 +2702,7 @@ export class BotDO {
     if (!gf2.ok || !gf2.result || !gf2.result.file_path) return null;
     const mp64 = b64urlEncode(gf2.result.file_path);
     const sig = await dlSig(this.env, newMfid, exp);
-    return `${u.origin}/dl/${exp}/${sig}/${newMfid}/${mp64}/${encodeURIComponent(newName)}`;
+    return `${DL_PUBLIC_BASE}/dl/${exp}/${sig}/${newMfid}/${mp64}/${encodeURIComponent(newName)}`;
   }
 
   // Draft payload for the post-maker. meta_status/meta_error always
@@ -2719,14 +2721,15 @@ export class BotDO {
   // the missing one from the stored film (never re-download). ----
   async sendDirectLinkMessage(rec) {
     const o = rec.outputs || {};
+    const directUrl = dlPublicUrl(o.direct_url || '');
     return tg(this.env, 'sendMessage', {
       chat_id: rec.chatId, parse_mode: 'HTML',
       link_preview_options: { is_disabled: true },
       text: '🔗 <b>لینک دانلود مستقیم فیلم آماده شد!</b>\n\n' +
         (o.title ? `📄 <code>${escHtml(o.title)}</code>\n\n` : '') +
-        `<code>${escHtml(o.direct_url)}</code>`,
+        `<code>${escHtml(directUrl)}</code>`,
       reply_markup: { inline_keyboard: [[
-        { text: '⬇️ دانلود مستقیم', url: o.direct_url },
+        { text: '⬇️ دانلود مستقیم', url: directUrl },
       ]] },
     }).catch((e) => ({ ok: false, description: String(e && e.message ? e.message : e) }));
   }
@@ -3204,7 +3207,7 @@ export class BotDO {
               teaser: rec.archive.teaser,
               video: rec.archive.video,
             },
-            direct_url: o.direct_url,
+            direct_url: dlPublicUrl(o.direct_url || ''),
             title: o.title || '',
           });
         rec.links = res.links;
@@ -3595,7 +3598,7 @@ export class BotDO {
       method: 'POST',
       body: JSON.stringify({
         event_type: 'tg_dl_job',
-        client_payload: { ...payload, base: this.kv.base || '' },
+        client_payload: { ...payload, base: this.kv.base || '', dl_base: DL_PUBLIC_BASE },
       }),
     });
     if (r.status === 204) return { ok: true };
