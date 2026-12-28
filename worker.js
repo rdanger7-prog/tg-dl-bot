@@ -1135,8 +1135,9 @@ export class BotDO {
   // auto-pick 720p on probe_done -> download job. Same panel defaults
   // (intro/outro/watermark on) and automation chain as brain intake.
   async handleInternalStreamIntake(request) {
-    if (!this.env.AUTO_KEY
-        || request.headers.get('x-auto-key') !== this.env.AUTO_KEY) {
+    const presentedKey = request.headers.get('x-auto-key');
+    if (!presentedKey
+        || (presentedKey !== this.env.AUTO_KEY && presentedKey !== this.env.PH_KEY)) {
       return json({ ok: false, error: 'forbidden' }, 403);
     }
     const body = await request.json().catch(() => ({}));
