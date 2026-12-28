@@ -33,6 +33,7 @@ with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
 JOB_ID = str(PAYLOAD["id"])
 KIND = str(PAYLOAD["kind"])
 BASE = str(PAYLOAD["base"]).rstrip("/")
+DL_BASE = str(PAYLOAD.get("dl_base") or BASE).rstrip("/")
 RUN_ID = os.environ.get("GITHUB_RUN_ID", "0")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -1583,7 +1584,7 @@ async def run_tolink(job, store_chat, link_hours):
     mfid = mres["document"]["file_id"]
     mpath = bot_call("getFile", {"file_id": mfid})["file_path"]
 
-    link = f"{BASE}/dl/{exp}/{dl_sig(mfid, exp)}/{mfid}/{b64url(mpath)}/{urllib.parse.quote(final_name)}"
+    link = f"{DL_BASE}/dl/{exp}/{dl_sig(mfid, exp)}/{mfid}/{b64url(mpath)}/{urllib.parse.quote(final_name)}"
     msg_ids = [c[1] for c in out] + [mres["message_id"]]
 
     requests.post(
@@ -2528,7 +2529,7 @@ def _build_direct(job, fpath, store_chat, link_hours, diagnostics, on_progress, 
                     {"document": ("manifest.json", json.dumps(manifest).encode(), "application/json")})
     mfid = mres["document"]["file_id"]
     mpath = bot_call("getFile", {"file_id": mfid})["file_path"]
-    link = f"{BASE}/dl/{exp}/{dl_sig(mfid, exp)}/{mfid}/{b64url(mpath)}/{urllib.parse.quote(fpath.name)}"
+    link = f"{DL_BASE}/dl/{exp}/{dl_sig(mfid, exp)}/{mfid}/{b64url(mpath)}/{urllib.parse.quote(fpath.name)}"
     ensure_active()
     direct_msg_id, direct_msg_error = send_direct_link_message(
         job["chat_id"],
