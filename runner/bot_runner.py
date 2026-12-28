@@ -1252,12 +1252,18 @@ def _ffmpeg_stream(job, spec, out_dir):
     out = out_dir / "stream.mp4"
     headers = spec.get("headers") or {}
     dur = float(spec.get("duration") or 0)
+    # Reconnect + socket timeout: a stalled CDN segment must not hang
+    # the job forever (seen live: stuck at 3% for 10+ minutes).
+    net = ["-reconnect", "1", "-reconnect_streamed", "1",
+           "-reconnect_delay_max", "5", "-rw_timeout", "30000000"]
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"]
     hdr = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    cmd += net
     if hdr:
         cmd += ["-headers", hdr]
     cmd += ["-i", spec["url"]]
     if spec.get("audio_url"):
+        cmd += net
         if hdr:
             cmd += ["-headers", hdr]
         cmd += ["-i", spec["audio_url"], "-map", "0:v?", "-map", "1:a?"]
@@ -1266,9 +1272,19 @@ def _ffmpeg_stream(job, spec, out_dir):
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, bufsize=1, errors="replace")
     last_ui, last_hb = 0.0, 0.0
+    last_pct, last_advance = -1.0, time.time()
     for raw in p.stdout:
         line = raw.strip()
         if line.startswith("out_time_ms="):
+            # Stall watchdog: no media-time advance for 90s -> kill so
+            # download_stream re-sniffs and retries instead of hanging.
+            pct_now = parse_ffmpeg_progress(line, dur) if dur else None
+            if pct_now is not None:
+                if pct_now > last_pct:
+                    last_pct, last_advance = pct_now, time.time()
+                elif time.time() - last_advance > 90:
+                    p.kill()
+                    raise RuntimeError("دانلود استریم گیر کرد؛ دوباره تلاش می‌شود.")
             now = time.time()
             if now - last_hb >= 15:
                 if hook_hb("downloading").get("stop"):
