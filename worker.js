@@ -124,6 +124,9 @@ export class BotDO {
     if (url.pathname === '/internal/intake' && request.method === 'POST') {
       return this.handleInternalIntake(request);
     }
+    if (url.pathname === '/internal/stream-intake' && request.method === 'POST') {
+      return this.handleInternalStreamIntake(request);
+    }
     if (url.pathname.startsWith('/ai/') && request.method === 'POST') {
       return this.handleAi(request, url);
     }
@@ -1126,6 +1129,38 @@ export class BotDO {
       ok: true, job_id: job?.id || '',
       queue_position: job ? this.queuePosition(job) : 0,
     });
+  }
+
+  // ph-notify-bot automation: Pornhub page URL -> stream probe ->
+  // auto-pick 720p on probe_done -> download job. Same panel defaults
+  // (intro/outro/watermark on) and automation chain as brain intake.
+  async handleInternalStreamIntake(request) {
+    if (!this.env.AUTO_KEY
+        || request.headers.get('x-auto-key') !== this.env.AUTO_KEY) {
+      return json({ ok: false, error: 'forbidden' }, 403);
+    }
+    const body = await request.json().catch(() => ({}));
+    const uid = String(body.user_id || '');
+    if (!this.isAdmin(uid)) return json({ ok: false, error: 'not_admin' }, 403);
+    const streamUrl = String(body.stream_url || '');
+    const filmKey = /^[A-Za-z0-9_-]{1,64}$/.test(String(body.film_key || ''))
+      ? String(body.film_key) : '';
+    if (!filmKey || !/^https:\/\//i.test(streamUrl)) {
+      return json({ ok: false, error: 'bad_stream_intake' }, 400);
+    }
+    const chatId = Number(this.env.ADMIN_ID || uid);
+    const filename = String(body.filename || '').trim();
+    await this.startStreamProbe(uid, chatId, streamUrl,
+      filename ? sanitizeAutoFilename(filename).name : '', 0, {
+        film_key: filmKey,
+        meta: (body.metadata && typeof body.metadata === 'object') ? body.metadata : null,
+        meta_status: 'ok',
+        name_source: 'auto',
+        auto_quality: String(body.auto_quality || '720p'),
+        auto_title: String(body.title || '').slice(0, 180),
+        auto_uid: uid,
+      });
+    return json({ ok: true, probe_started: true, film_key: filmKey });
   }
 
   async handleOptCallback(cq, uid, chatId, msgId, data) {
@@ -3336,6 +3371,49 @@ export class BotDO {
         p.duration = d.duration || '';
         this.saveProbe(p);
         if (p.site === 'st') {
+          if (p.auto_quality) {
+            const want = parseInt(p.auto_quality, 10) || 720;
+            const opts = (p.options || []).map((o) => ({
+              o, h: parseInt(String(o.label || '').replace(/[^0-9]/g, ''), 10) || 0,
+            })).filter((x) => x.h > 0);
+            opts.sort((a, b) => {
+              const da = a.h <= want ? want - a.h : 10000 + (a.h - want);
+              const db = b.h <= want ? want - b.h : 10000 + (b.h - want);
+              return da - db;
+            });
+            const chosen = opts[0]?.o;
+            this.dropProbe(id);
+            if (!chosen) {
+              await tg(this.env, 'editMessageText', {
+                chat_id: p.chat_id, message_id: p.msg_id, parse_mode: 'HTML',
+                text: '❌ <b>کیفیت قابل دانلودی پیدا نشد.</b>',
+              });
+              return json({ ok: true });
+            }
+            await tg(this.env, 'editMessageText', {
+              chat_id: p.chat_id, message_id: p.msg_id, parse_mode: 'HTML',
+              text: `📡 <b>کیفیت خودکار انتخاب شد:</b> ${escHtml(chosen.label)} — ${escHtml(chosen.size_txt || '')}\n🚀 دانلود شروع می‌شود…`,
+            });
+            const panel = await this.createOptPanel({
+              uid: p.auto_uid || String(this.env.ADMIN_ID || ''), chat_id: p.chat_id,
+              kind: 'st', url: p.url,
+              title: p.auto_title || p.title || '🎬 فیلم استریم',
+              custom_name: p.custom_name || '',
+              stream: { ...chosen.spec, label: chosen.label, size_txt: chosen.size_txt || '' },
+              ...nbFieldsFrom(p),
+            });
+            const gate = await this.ensureDupGate(panel);
+            if (gate.blocked) {
+              await tg(this.env, 'sendMessage', {
+                chat_id: p.chat_id, parse_mode: 'HTML',
+                text: '⚠️ <b>این فیلم تکراری تشخیص داده شد</b> و دانلود خودکار شروع نشد؛ روی پنل گزینه‌ها می‌توانی خودت تأییدش کنی.',
+              });
+              return json({ ok: true });
+            }
+            const ready = this.getPending(panel.id) || panel;
+            await this.startFromPanel(ready, ready.uid, p.chat_id, ready.msg_id);
+            return json({ ok: true });
+          }
           await this.sendStreamOptions(p);
           return json({ ok: true });
         }
