@@ -293,7 +293,8 @@ class DirectLinkChunkProgressTests(unittest.TestCase):
             "send_direct_link_message": lambda chat, text, link: (900, None),
             "hook": lambda path, body: True,
             "dl_sig": lambda mfid, exp: "sig", "b64url": lambda s: "b64",
-            "BASE": "https://dl.example", "NEVER_SEC": 4102444800,
+            "BASE": "https://dl.example", "DL_BASE": "https://dl.example",
+            "NEVER_SEC": 4102444800,
             "json": _json, "html": _html, "time": time_mod,
             "urllib": type("U", (), {"parse": _urlparse}),
         }
