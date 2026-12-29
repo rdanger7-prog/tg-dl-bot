@@ -32,6 +32,10 @@ with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
 
 JOB_ID = str(PAYLOAD["id"])
 KIND = str(PAYLOAD["kind"])
+# Runner generation: «شروع مجدد» bumps it in the worker, so hooks
+# from this (old) runner are answered stop and it exits instead of
+# duplicating outputs. Old dispatches without attempt count as 1.
+ATTEMPT = int(PAYLOAD.get("attempt") or 1)
 BASE = str(PAYLOAD["base"]).rstrip("/")
 DL_BASE = str(PAYLOAD.get("dl_base") or BASE).rstrip("/")
 RUN_ID = os.environ.get("GITHUB_RUN_ID", "0")
@@ -68,7 +72,7 @@ def hook(path, body):
     try:
         r = requests.post(
             BASE + path,
-            json={"id": JOB_ID, **body},
+            json={"id": JOB_ID, "attempt": ATTEMPT, **body},
             headers={"X-Runner-Key": RUNNER_KEY},
             timeout=25,
         )
@@ -160,6 +164,10 @@ PROG_FOOTER = ""
 JOB_REF = None
 PROG_LAST_EDIT = [0.0]
 OUTPUTS_CURRENT = {}
+# 'downloading' while fetching from the source (restart allowed),
+# 'processing' once outputs are being built/uploaded (restart would
+# duplicate them, so the button disappears and the worker refuses).
+JOB_PHASE = "downloading"
 
 
 def _prog_waiting():
@@ -169,9 +177,10 @@ def _prog_waiting():
 def prog_reset(job):
     """Initial 4-line state from carried-over outputs / fix target."""
     global PROG, PROG_ENABLED, PROG_TITLE, PROG_DETAIL, OUTPUTS_CURRENT
-    global PROG_FOOTER, JOB_REF
+    global PROG_FOOTER, JOB_REF, JOB_PHASE
     JOB_REF = job
     kind = job.get("kind") or KIND
+    JOB_PHASE = "processing" if kind in ("fixout", "tolink") else "downloading"
     PROG_ENABLED = kind in ("tr", "st", "dl", "yt", "tw", "fixout")
     PROG_TITLE = job.get("custom_name") or job.get("title") or "فیلم"
     PROG_DETAIL = ""
@@ -296,7 +305,7 @@ def render_progress_text(state, title, header="", footer="", detail=""):
 
 
 def hb_payload(status):
-    body = {"status": status}
+    body = {"status": status, "phase": JOB_PHASE}
     if PROG_ENABLED:
         body["prog"] = {k: dict(v) for k, v in PROG.items()}
         if OUTPUTS_CURRENT:
@@ -308,6 +317,22 @@ def hook_hb(status):
     resp = hook("/hook/hb", hb_payload(status))
     apply_nb_update(resp)
     return resp
+
+
+def job_keyboard():
+    """Progress-message buttons. «شروع مجدد» only while the source
+    download is still running; processing/upload keeps cancel only,
+    matching the worker-side guard."""
+    cancel = {"text": "❌ لغو", "callback_data": f"cancel:{JOB_ID}",
+              "style": "danger"}
+    video_done = (PROG.get("video") or {}).get("state") == "done"
+    if KIND in ("tr", "st", "dl", "yt", "tw") and JOB_PHASE == "downloading" \
+            and not video_done:
+        return {"inline_keyboard": [[
+            {"text": "🔁 شروع مجدد", "callback_data": f"restart:{JOB_ID}",
+             "style": "primary"},
+            cancel]]}
+    return {"inline_keyboard": [[cancel]]}
 
 
 def prog_edit(job, header="", footer="", buttons=True, force=False):
@@ -325,8 +350,7 @@ def prog_edit(job, header="", footer="", buttons=True, force=False):
             "\n".join(x for x in [footer, PROG_FOOTER] if x), PROG_DETAIL),
     }
     if buttons:
-        payload["reply_markup"] = {"inline_keyboard": [[
-            {"text": "❌ لغو", "callback_data": f"cancel:{JOB_ID}", "style": "danger"}]]}
+        payload["reply_markup"] = job_keyboard()
     try:
         requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
                       json=payload, timeout=15)
@@ -408,7 +432,7 @@ def edit_progress(chat_id, msg_id, title, stage, done, total, speed, peers=None,
                 "message_id": msg_id,
                 "parse_mode": "HTML",
                 "text": "\n".join(lines),
-                "reply_markup": {"inline_keyboard": [[{"text": "❌ لغو", "callback_data": f"cancel:{JOB_ID}", "style": "danger"}]]},
+                "reply_markup": job_keyboard(),
             },
             timeout=15,
         )
@@ -428,8 +452,7 @@ def send_stage(job, text, key=None, stage=None):
             json={
                 "chat_id": job["chat_id"], "message_id": job["msg_id"],
                 "parse_mode": "HTML", "text": text,
-                "reply_markup": {"inline_keyboard": [[
-                    {"text": "❌ لغو", "callback_data": f"cancel:{JOB_ID}", "style": "danger"}]]},
+                "reply_markup": job_keyboard(),
             },
             timeout=15,
         )
@@ -2827,7 +2850,8 @@ async def wait_for_auto_name(job, timeout=240):
 
 
 async def upload_media(job, files, store_chat="", link_hours=24):
-    global PROG_TITLE
+    global PROG_TITLE, JOB_PHASE
+    JOB_PHASE = "processing"
     app = Client("bot_session", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
     await app.start()
     rename_kb = InlineKeyboardMarkup(
@@ -3312,6 +3336,7 @@ async def run_fixout(job, store_chat="", link_hours=24):
 
 
 def main():
+    global JOB_PHASE
     res = hook("/hook/start", {"run_id": RUN_ID})
     if not res or res.get("stop") or not res.get("job"):
         return
@@ -3351,6 +3376,7 @@ def main():
 
             if not files:
                 raise RuntimeError("هیچ فایلی دانلود نشد.")
+            JOB_PHASE = "processing"
             prog_set(job, "video", "active",
                      "دانلود تمام شد؛ در حال آماده‌سازی خروجی‌ها", None,
                      detail="", hb=True)
