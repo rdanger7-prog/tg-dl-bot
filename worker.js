@@ -16,6 +16,12 @@ const GH_API = 'https://api.github.com';
 const DL_PUBLIC_BASE = 'https://dl.janfadaxxx.fun'; // public direct-link host (custom domain on this Worker)
 function dlPublicUrl(u) { try { const x = new URL(u); if ((x.host === 'tg-dl-bot.r-danger7.workers.dev' || x.host === 'dl.janfadaxxx.fun') && x.pathname.startsWith('/dl/')) return DL_PUBLIC_BASE + x.pathname + x.search; } catch {} return u; }
 const ACTIVE = ['starting', 'downloading', 'uploading'];
+// Restart (شروع مجدد) is only for a film still being fetched from its
+// source. Once processing/upload starts, restarting would duplicate
+// outputs, so the button disappears and the handler refuses too.
+const RESTARTABLE_KINDS = ['tr', 'st', 'dl', 'yt', 'tw'];
+const RESTART_CONFIRM_MS = 30 * 1000; // second tap confirms (progress is lost)
+const RESTART_COOLDOWN_MS = 45 * 1000; // let the fresh runner actually start
 const START_TIMEOUT = 15 * 60 * 1000;
 const HB_TIMEOUT = 5 * 60 * 1000;
 const LINK_MAX = 2000 * 1024 * 1024;
@@ -33,6 +39,22 @@ const DEFAULT_CFG = {
   yt: { max: 2 },
   link_hours: 24,
 };
+
+// Buttons under an active job's progress message. «شروع مجدد» only
+// while the source download is still running (starting/downloading,
+// not processing/uploading); queued and uploading jobs keep cancel
+// only, so the button is never decorative.
+export function activeJobButtons(j) {
+  if (!j) return [];
+  const cancel = { text: '❌ لغو', callback_data: `cancel:${j.id}`, style: 'danger' };
+  const canRestart = RESTARTABLE_KINDS.includes(j.kind) &&
+    ['starting', 'downloading'].includes(j.status) &&
+    j.phase !== 'processing' &&
+    !(j.prog && j.prog.video && j.prog.video.state === 'done');
+  return [canRestart
+    ? [{ text: '🔁 شروع مجدد', callback_data: `restart:${j.id}`, style: 'primary' }, cancel]
+    : [cancel]];
+}
 
 export default {
   async fetch(request, env, ctx) {
@@ -187,6 +209,11 @@ export class BotDO {
         await this.cancelJob(j);
         await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'لغو شد ✅' });
         await tg(this.env, 'editMessageText', { chat_id: j.chat_id, message_id: j.msg_id, text: '❌ عملیات لغو شد.' });
+        return;
+      }
+
+      if (data.startsWith('restart:')) {
+        await this.handleRestartCallback(cq, uid, data.split(':')[1]);
         return;
       }
 
@@ -1764,6 +1791,12 @@ export class BotDO {
       dup_status: dup_status || '', dup_error: dup_error || '', dup_confirmed: !!dup_confirmed,
       queue_pos_shown: 0, queue_shown_key: '',
       status: 'queued', created: Date.now(), started: 0, hb: Date.now(), run_id: 0,
+      // attempt = runner generation. Restart bumps it before anything
+      // else, so hooks from the old runner are rejected as stale even
+      // if its GitHub run is slow to die. phase flips to 'processing'
+      // when the source download finishes (restart then refuses).
+      attempt: 1, phase: 'downloading',
+      restart_count: 0, last_restart_at: 0, restart_armed_at: 0, restarting: false,
     };
     this.saveJob(j);
     return j;
@@ -1828,7 +1861,7 @@ export class BotDO {
       chat_id: j.chat_id, message_id: j.msg_id, parse_mode: 'HTML',
       text: this.progTextForJob(j, header, footer),
       reply_markup: { inline_keyboard: buttons === null
-        ? [[{ text: '❌ لغو', callback_data: `cancel:${j.id}`, style: 'danger' }]]
+        ? activeJobButtons(j)
         : buttons },
     }).catch(() => {});
   }
@@ -1969,7 +2002,7 @@ export class BotDO {
     await tg(this.env, 'editMessageText', {
       chat_id: j.chat_id, message_id: j.msg_id, parse_mode: 'HTML',
       text: `🕒 <b>در صف انتظار...</b>\n📄 <code>${escHtml(j.title)}</code>` + this.nbJobDiagLine(j),
-      reply_markup: { inline_keyboard: [[{ text: '❌ لغو', callback_data: `cancel:${j.id}`, style: 'danger' }]] },
+      reply_markup: { inline_keyboard: activeJobButtons(j) },
     });
   }
 
@@ -1991,6 +2024,156 @@ export class BotDO {
     }
     this.cleanupAwaitingAuto(j.id);
     await this.tick();
+  }
+
+  // Why «شروع مجدد» must not run right now ('' = it may). Checked on
+  // every tap, so a stale button on an old message can never restart
+  // a queued/uploading/finished job or duplicate ready outputs.
+  restartBlockReason(j) {
+    if (!RESTARTABLE_KINDS.includes(j.kind)) return 'برای این نوع کار «شروع مجدد» نیست.';
+    if (j.restarting) return '⏳ شروع مجدد در حال انجامه؛ یه لحظه صبر کن.';
+    if (j.status === 'queued') {
+      return 'این فیلم هنوز توی صفه و دانلودش شروع نشده؛ نیازی به شروع مجدد نیست.';
+    }
+    const rec = this.loadAuto(j.retry_for || j.id);
+    const videoReady = !!(rec && outputState(rec, 'video') === 'ready');
+    if (j.status === 'uploading' || j.phase === 'processing' || videoReady ||
+        (j.prog && j.prog.video && j.prog.video.state === 'done')) {
+      return 'فیلم دانلود شده و الان مرحله پردازش/آپلوده؛ شروع مجدد اینجا خروجی‌ها رو تکراری می‌کنه، پس انجام نشد.';
+    }
+    if (!['starting', 'downloading'].includes(j.status)) return 'این کار دیگر فعال نیست.';
+    const waitMs = RESTART_COOLDOWN_MS - (Date.now() - (j.last_restart_at || 0));
+    if (j.last_restart_at && waitMs > 0) {
+      return `⏳ تازه شروع مجدد شد و سرور تازه در حال راه‌افتادنه؛ ${Math.ceil(waitMs / 1000)} ثانیه دیگه اگه باز کند بود دوباره بزن.`;
+    }
+    return '';
+  }
+
+  async handleRestartCallback(cq, uid, id) {
+    const answer = (text, alert = false) => tg(this.env, 'answerCallbackQuery', {
+      callback_query_id: cq.id, text, show_alert: alert,
+    });
+    const j = this.jobs.get(id);
+    if (!j) return answer('این کار دیگر فعال نیست.');
+    if (!this.isAdmin(uid) && String(j.chat_id) !== uid) {
+      return answer('⛔ دسترسی ندارید.', true);
+    }
+    const blocked = this.restartBlockReason(j);
+    if (blocked) return answer(blocked, true);
+    // Two taps: the downloaded part lives on the old runner and is
+    // lost, so one accidental tap must not throw it away. The armed
+    // state lives on the job, so the runner editing the progress
+    // message every few seconds cannot wipe the confirmation.
+    const now = Date.now();
+    if (!j.restart_armed_at || now - j.restart_armed_at > RESTART_CONFIRM_MS) {
+      j.restart_armed_at = now;
+      this.saveJob(j);
+      return answer('⚠️ شروع مجدد یعنی سرور فعلی قطع و دانلود از صفر با سرور تازه شروع می‌شه. برای تأیید، دوباره «شروع مجدد» رو بزن.', true);
+    }
+    j.restart_armed_at = 0;
+    this.saveJob(j);
+    await answer('🔁 شروع مجدد؛ سرور قبلی قطع و دانلود از نو شروع می‌شه');
+    await this.restartJob(j);
+  }
+
+  // Cancel every still-active GitHub run of this job. The fresh
+  // attempt is not dispatched yet at this point, so any active run
+  // carrying this job's name belongs to an old attempt — including
+  // one whose run_id the worker never learned (restart tapped while
+  // the runner was still installing). Best-effort: the attempt bump
+  // in restartJob already makes old-runner hooks stale, so a failed
+  // cancel API call cannot resurrect the old download.
+  async cancelGithubRunsForJob(j, knownRunId = 0) {
+    if (!this.env.GH_TOKEN || !this.env.GH_REPO) return 0;
+    const ids = new Set();
+    if (Number(knownRunId)) ids.add(Number(knownRunId));
+    try {
+      const r = await this.gh(
+        `/repos/${this.env.GH_REPO}/actions/runs?event=repository_dispatch&per_page=100`,
+        { signal: AbortSignal.timeout(8000) });
+      if (r.ok) {
+        const data = await r.json().catch(() => ({}));
+        for (const run of data.workflow_runs || []) {
+          if (run.name === `${j.kind}-${j.id}` && run.status !== 'completed') ids.add(run.id);
+        }
+      }
+    } catch {}
+    let cancelled = 0;
+    for (const runId of ids) {
+      try {
+        const r = await this.gh(
+          `/repos/${this.env.GH_REPO}/actions/runs/${runId}/cancel`,
+          { method: 'POST', signal: AbortSignal.timeout(8000) });
+        if (r.ok) cancelled++;
+      } catch {}
+    }
+    return cancelled;
+  }
+
+  // Real restart, same job: bump the runner generation first (old
+  // hooks become stale immediately), cancel the old GitHub run(s),
+  // reset only the download state, then re-dispatch through the
+  // normal queue. Job id, queue sequence/position, options, name,
+  // metadata and already-ready outputs are all preserved; only the
+  // partial download on the old runner is discarded.
+  async restartJob(j) {
+    const now = Date.now();
+    const oldRunId = Number(j.run_id) || 0;
+    j.restarting = true;
+    j.restart_armed_at = 0;
+    j.attempt = (Number(j.attempt) || 1) + 1;
+    j.restart_count = (Number(j.restart_count) || 0) + 1;
+    j.last_restart_at = now;
+    j.status = 'queued';
+    j.phase = 'downloading';
+    j.started = 0;
+    j.hb = now;
+    j.run_id = 0;
+    j.prog = initialProgState(j.prev_outputs, j.only_outputs, '');
+    j.queue_pos_shown = 0;
+    j.queue_shown_key = '';
+    this.saveJob(j);
+
+    const rec = this.loadAuto(j.retry_for || j.id);
+    let readyLabels = [];
+    if (rec) {
+      readyLabels = OUTPUT_DEFS
+        .filter((d) => d.key !== 'video' && outputState(rec, d.key) === 'ready')
+        .map((d) => d.label);
+      rec.attempt = j.attempt;
+      rec.prog = initialProgState(rec.outputs, j.only_outputs, '');
+      rec.error = '';
+      rec.job_spec = jobSpecFrom(j);
+      if (rec.status !== 'done' && rec.status !== 'running') {
+        if (j.retry_for) { rec.status = 'retrying'; rec.retry_job_id = j.id; }
+        else rec.status = 'awaiting_outputs';
+      }
+      this.saveAuto(rec);
+    }
+
+    const readyNote = readyLabels.length
+      ? `\n✅ خروجی آماده (${readyLabels.join('، ')}) سر جاش می‌مونه و دوباره ساخته نمی‌شه.`
+      : '';
+    if (this.isProgJob(j)) {
+      await this.editProgJob(j, '🔁 <b>شروع مجدد...</b>',
+        `\nسرور قبلی قطع شد و دانلود با سرور تازه از صفر شروع می‌شه.${readyNote}`,
+        [[{ text: '❌ لغو', callback_data: `cancel:${j.id}`, style: 'danger' }]]);
+    } else {
+      await tg(this.env, 'editMessageText', {
+        chat_id: j.chat_id, message_id: j.msg_id, parse_mode: 'HTML',
+        text: `🔁 <b>شروع مجدد...</b>\nسرور قبلی قطع شد و دانلود با سرور تازه از صفر شروع می‌شه.${readyNote}\n📄 <code>${escHtml(j.title)}</code>`,
+        reply_markup: { inline_keyboard: activeJobButtons(j) },
+      }).catch(() => {});
+    }
+
+    await this.cancelGithubRunsForJob(j, oldRunId).catch(() => {});
+    j.restarting = false;
+    this.saveJob(j);
+    await this.tick();
+    // Honest state if limits/queue kept it waiting instead of starting.
+    const cur = this.jobs.get(j.id);
+    if (cur && cur.status === 'queued') await this.updateQueuedMsg(cur, true);
+    return cur;
   }
 
   async alarm() { await this.tick(); }
@@ -2035,7 +2218,7 @@ export class BotDO {
                 await tg(this.env, 'editMessageText', {
                   chat_id: j.chat_id, message_id: j.msg_id, parse_mode: 'HTML',
                   text: `🚀 <b>در حال آماده‌سازی سرور گیت‌هاب...</b> (${mins} دقیقه)\n${label}\n📄 <code>${escHtml(j.title)}</code>` + this.nbJobDiagLine(j),
-                  reply_markup: { inline_keyboard: [[{ text: '❌ لغو', callback_data: `cancel:${j.id}`, style: 'danger' }]] },
+                  reply_markup: { inline_keyboard: activeJobButtons(j) },
                 });
               }
             }
@@ -2076,7 +2259,7 @@ export class BotDO {
         j.queue_shown_key = '';
         this.saveJob(j);
 
-        const r = await this.dispatch({ id: j.id, kind: j.kind });
+        const r = await this.dispatch({ id: j.id, kind: j.kind, attempt: Number(j.attempt) || 1 });
         if (!r.ok) {
           this.dropJob(j.id);
           await this.finalizeProgError(j, `خطا در ارسال به گیت‌هاب: ${r.error}`);
@@ -2097,7 +2280,7 @@ export class BotDO {
           await tg(this.env, 'editMessageText', {
             chat_id: j.chat_id, message_id: j.msg_id, parse_mode: 'HTML',
             text: `🚀 <b>در حال آماده‌سازی سرور گیت‌هاب...</b>\n📄 <code>${escHtml(j.title)}</code>` + this.nbJobDiagLine(j),
-            reply_markup: { inline_keyboard: [[{ text: '❌ لغو', callback_data: `cancel:${j.id}`, style: 'danger' }]] },
+            reply_markup: { inline_keyboard: activeJobButtons(j) },
           });
         }
         active++;
@@ -2194,6 +2377,7 @@ export class BotDO {
       if (!existing.prog_msg_id && j.msg_id) existing.prog_msg_id = j.msg_id;
       if (!existing.job_spec) existing.job_spec = jobSpecFrom(j);
       if (!existing.title) existing.title = j.title || '';
+      if (!existing.attempt) existing.attempt = Number(j.attempt) || 1;
       this.saveAuto(existing);
       return existing;
     }
@@ -2205,6 +2389,7 @@ export class BotDO {
       custom_name: j.custom_name || '', name_truncated: !!j.name_truncated,
       outputs: {}, prog: initialProgState(null, null, ''),
       prog_msg_id: j.msg_id || 0, title: j.title || '',
+      attempt: Number(j.attempt) || 1,
       job_spec: jobSpecFrom(j),
       status: 'awaiting_outputs', created: Date.now(),
     };
@@ -2983,6 +3168,7 @@ export class BotDO {
       only_outputs: onlyKeys, retry_for: rec.jobId,
     });
     rec.retry_job_id = j.id;
+    rec.attempt = Number(j.attempt) || 1;
     rec.status = 'retrying';
     rec.error = '';
     rec.prog = initialProgState(rec.outputs, onlyKeys, '');
@@ -3446,7 +3632,20 @@ export class BotDO {
     }
 
     const j = this.jobs.get(id);
+    // Stale runner generation (job was restarted): every hook from
+    // the old attempt is ignored and answered stop, so it exits at
+    // its next heartbeat and can never finalize/duplicate outputs.
+    // Runners dispatched before attempts existed send no attempt and
+    // count as attempt 1.
+    if (j && Number(d.attempt || 1) !== (Number(j.attempt) || 1)) {
+      return json({ stop: true, stale_attempt: true });
+    }
     if (!j) {
+      const recForAttempt = this.loadAuto(d.retry_for || id);
+      if (recForAttempt && recForAttempt.attempt &&
+          Number(d.attempt || 1) !== Number(recForAttempt.attempt)) {
+        return json({ stop: true, stale_attempt: true });
+      }
       // Retried fix-output hook after the fix job was dropped.
       const fixRec = this.findAutoByFixJob(id);
       if (fixRec && (path === '/hook/done' || path === '/hook/fail')) {
@@ -3502,6 +3701,7 @@ export class BotDO {
 
     if (path === '/hook/start') {
       j.status = 'downloading';
+      j.phase = 'downloading';
       j.run_id = Number(d.run_id) || 0;
       j.hb = Date.now();
       this.saveJob(j);
@@ -3516,6 +3716,7 @@ export class BotDO {
     if (path === '/hook/hb') {
       j.hb = Date.now();
       if (d.status) j.status = d.status;
+      if (d.phase === 'downloading' || d.phase === 'processing') j.phase = d.phase;
       if (d.prog) j.prog = d.prog;
       this.saveJob(j);
       // Persist progress + partial outputs so a dead runner still
