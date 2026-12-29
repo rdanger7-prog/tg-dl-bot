@@ -1321,3 +1321,186 @@ test('brain intake: precomputed filename applied, no re-extraction', async () =>
     assert.equal(job.meta.studio, 'FakeHub');
   } finally { restore(); }
 });
+
+// ---- Restart button (شروع مجدد) for a slow source download ----
+// Full path through handleUpdate routing: arm -> confirm -> old
+// GitHub runs cancelled -> same job re-dispatched as attempt 2 ->
+// stale attempt-1 hooks rejected -> queue position preserved.
+import { activeJobButtons } from '../worker.js';
+
+const restartTap = (bot, id, uid = 777, msgId = 1001) => bot.handleUpdate({
+  callback_query: {
+    id: 'cq-restart-' + Math.random(), from: { id: uid },
+    message: { chat: { id: 777 }, message_id: msgId },
+    data: `restart:${id}`,
+  },
+});
+const lastAnswer = (calls) =>
+  calls.tg.filter((c) => c.method === 'answerCallbackQuery').pop();
+
+test('restart buttons: only while source download is running', () => {
+  const btns = (j) => activeJobButtons(j).flat().map((b) => b.callback_data);
+  assert.deepEqual(btns({ id: 'x', kind: 'tr', status: 'downloading', phase: 'downloading' }),
+    ['restart:x', 'cancel:x']);
+  assert.deepEqual(btns({ id: 'x', kind: 'st', status: 'starting', phase: 'downloading' }),
+    ['restart:x', 'cancel:x']);
+  assert.deepEqual(btns({ id: 'x', kind: 'tr', status: 'queued', phase: 'downloading' }), ['cancel:x']);
+  assert.deepEqual(btns({ id: 'x', kind: 'tr', status: 'uploading', phase: 'processing' }), ['cancel:x']);
+  assert.deepEqual(btns({ id: 'x', kind: 'tr', status: 'downloading', phase: 'processing' }), ['cancel:x']);
+  assert.deepEqual(btns({ id: 'x', kind: 'fixout', status: 'downloading', phase: 'processing' }), ['cancel:x']);
+  assert.deepEqual(btns({ id: 'x', kind: 'tolink', status: 'downloading', phase: 'downloading' }), ['cancel:x']);
+});
+
+test('restart: confirm tap, old runs cancelled, attempt 2 dispatched, stale hooks rejected, queue kept', async () => {
+  const { bot, calls, restore } = makePhase3();
+  try {
+    bot.env.RUNNER_KEY = 'k';
+    bot.env.GH_TOKEN = 'gh-test';
+    bot.env.GH_REPO = 'rdanger7-prog/tg-dl-bot';
+    bot.users = new Set(['999']);
+    const ghCalls = [];
+    let j1ref = null;
+    bot.gh = async (path, init = {}) => {
+      ghCalls.push({ path, method: init.method || 'GET' });
+      if (path.includes('/actions/runs?')) {
+        return { ok: true, status: 200, json: async () => ({ workflow_runs: [
+          { id: 111, name: `tr-${j1ref.id}`, status: 'in_progress' },
+          { id: 112, name: `tr-${j1ref.id}`, status: 'queued' },
+          { id: 113, name: `tr-${j1ref.id}`, status: 'completed' },
+          { id: 114, name: 'tr-otherjob', status: 'in_progress' },
+        ] }) };
+      }
+      return { ok: true, status: 202, json: async () => ({}) };
+    };
+    const j1 = await addNbJob(bot, 'Film1', 'fk1', 1001);
+    j1ref = j1;
+    const j2 = await addNbJob(bot, 'Film2', 'fk2', 1002);
+    await bot.tick();
+    assert.equal(bot.jobs.get(j1.id).status, 'starting');
+    assert.deepEqual(calls.dispatches, [{ id: j1.id, kind: 'tr', attempt: 1 }]);
+    const seqBefore = j1.seq;
+    // Slow torrent, as in Carter's screenshot: 2%, a few peers.
+    j1.status = 'downloading';
+    j1.phase = 'downloading';
+    j1.run_id = 111;
+    j1.prog = { video: { state: 'active', pct: 2, stage: '🧲 در حال دانلود تورنت' } };
+    bot.saveJob(j1);
+
+    // A non-owner allowed user cannot restart someone else's job.
+    await restartTap(bot, j1.id, 999);
+    assert.ok(lastAnswer(calls).body.text.includes('دسترسی ندارید'));
+    assert.equal(bot.jobs.get(j1.id).restart_armed_at, 0);
+
+    // First tap only arms the confirmation; nothing is cancelled yet.
+    await restartTap(bot, j1.id);
+    assert.equal(lastAnswer(calls).body.show_alert, true);
+    assert.ok(lastAnswer(calls).body.text.includes('دوباره'));
+    assert.equal(calls.dispatches.length, 1);
+    assert.equal(ghCalls.length, 0);
+    assert.equal(bot.jobs.get(j1.id).attempt, 1);
+
+    // Second tap executes the real restart.
+    await restartTap(bot, j1.id);
+    const after = bot.jobs.get(j1.id);
+    assert.equal(after.attempt, 2);
+    assert.equal(after.restart_count, 1);
+    assert.equal(after.seq, seqBefore); // queue position preserved
+    assert.equal(after.status, 'starting'); // fresh runner dispatched
+    assert.equal(after.run_id, 0);
+    assert.deepEqual(calls.dispatches[1], { id: j1.id, kind: 'tr', attempt: 2 });
+    // Both active old runs cancelled; completed/other jobs untouched.
+    const cancels = ghCalls.filter((c) => c.method === 'POST').map((c) => c.path);
+    assert.ok(cancels.some((p) => p.endsWith('/runs/111/cancel')), cancels.join(','));
+    assert.ok(cancels.some((p) => p.endsWith('/runs/112/cancel')), cancels.join(','));
+    assert.ok(!cancels.some((p) => p.includes('/113/') || p.includes('/114/')));
+    // Next film still waits behind the restarted head.
+    assert.equal(bot.jobs.get(j2.id).status, 'queued');
+    assert.equal(bot.jobs.get(j2.id).queue_pos_shown, 1);
+    // Progress message shows the fresh start with restart+cancel.
+    const edit = calls.tg.filter((c) => c.method === 'editMessageText' && c.body.message_id === 1001).pop();
+    assert.ok(edit.body.text.includes('آماده‌سازی سرور گیت‌هاب'), edit.body.text);
+    assert.deepEqual(edit.body.reply_markup.inline_keyboard.flat().map((b) => b.callback_data),
+      [`restart:${j1.id}`, `cancel:${j1.id}`]);
+
+    // Old runner heartbeat: stale attempt, told to stop, no state change.
+    let res = await bot.handleRunnerHook(
+      hookReq(j1.id, { attempt: 1, status: 'downloading', phase: 'downloading',
+        prog: { video: { state: 'active', pct: 99, stage: 'old' } } }), '/hook/hb');
+    let body = await res.json();
+    assert.equal(body.stop, true);
+    assert.equal(body.stale_attempt, true);
+    assert.equal(bot.jobs.get(j1.id).status, 'starting');
+    assert.notEqual(bot.jobs.get(j1.id).prog.video.pct, 99);
+
+    // Old runner done-hook cannot finalize the film or release the queue.
+    res = await bot.handleRunnerHook(
+      hookReq(j1.id, { attempt: 1, outputs: doneOutputs('Film1') }), '/hook/done');
+    body = await res.json();
+    assert.equal(body.stop, true);
+    assert.equal(bot.loadAuto(j1.id).status, 'awaiting_outputs');
+    assert.equal(bot.jobs.get(j2.id).status, 'queued');
+    assert.equal(calls.dispatches.length, 2);
+
+    // Fresh runner heartbeat is accepted.
+    res = await bot.handleRunnerHook(
+      hookReq(j1.id, { attempt: 2, status: 'downloading', phase: 'downloading',
+        prog: { video: { state: 'active', pct: 5, stage: '🧲 در حال دانلود تورنت' } } }), '/hook/hb');
+    body = await res.json();
+    assert.equal(body.stop, false);
+    assert.equal(bot.jobs.get(j1.id).status, 'downloading');
+    assert.equal(bot.jobs.get(j1.id).prog.video.pct, 5);
+
+    // Cooldown: an immediate re-tap explains the wait, no re-dispatch.
+    await restartTap(bot, j1.id);
+    assert.ok(lastAnswer(calls).body.text.includes('ثانیه'));
+    assert.equal(calls.dispatches.length, 2);
+    assert.equal(bot.jobs.get(j1.id).attempt, 2);
+
+    // Once processing starts, restart refuses (would duplicate outputs).
+    const cur = bot.jobs.get(j1.id);
+    cur.last_restart_at = Date.now() - 60000;
+    bot.saveJob(cur);
+    await bot.handleRunnerHook(
+      hookReq(j1.id, { attempt: 2, status: 'downloading', phase: 'processing' }), '/hook/hb');
+    await restartTap(bot, j1.id);
+    assert.ok(lastAnswer(calls).body.text.includes('پردازش/آپلود'));
+    assert.equal(calls.dispatches.length, 2);
+
+    // Queued film: restart is meaningless and refused honestly.
+    await restartTap(bot, j2.id, 777, 1002);
+    assert.ok(lastAnswer(calls).body.text.includes('توی صفه'));
+    assert.equal(calls.dispatches.length, 2);
+  } finally { restore(); }
+});
+
+test('restart: ready outputs preserved, only the download restarts', async () => {
+  const { bot, calls, restore } = makePhase3();
+  try {
+    const j = bot.addJob({
+      kind: 'dl', chat_id: 777, msg_id: 555, url: 'https://x/f.mp4', title: 'Film',
+      prev_outputs: { screenshot_msg_id: 11 },
+      only_outputs: ['teaser', 'direct'],
+    });
+    bot.precreateAuto(j);
+    const rec = bot.loadAuto(j.id);
+    rec.outputs = { screenshot_msg_id: 11, title: 'Film' };
+    bot.saveAuto(rec);
+    j.status = 'downloading';
+    j.phase = 'downloading';
+    bot.saveJob(j);
+
+    await restartTap(bot, j.id, 777, 555);
+    await restartTap(bot, j.id, 777, 555);
+    assert.deepEqual(calls.dispatches, [{ id: j.id, kind: 'dl', attempt: 2 }]);
+    const after = bot.loadAuto(j.id);
+    assert.equal(after.outputs.screenshot_msg_id, 11); // ready output kept
+    assert.equal(after.prog.screenshot.state, 'done');
+    assert.equal(after.prog.video.state, 'waiting');
+    assert.equal(after.attempt, 2);
+    const edit = calls.tg.filter((c) => c.method === 'editMessageText' && c.body.message_id === 555)
+      .find((c) => c.body.text.includes('شروع مجدد'));
+    assert.ok(edit, 'restart message shown');
+    assert.ok(edit.body.text.includes('خروجی آماده'), edit.body.text);
+    assert.ok(edit.body.text.includes('اسکرین‌شات'), edit.body.text);
+  } finally { restore(); }
+});
