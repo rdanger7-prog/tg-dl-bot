@@ -22,7 +22,7 @@ from pathlib import Path
 import arabic_reshaper
 import requests
 from bidi.algorithm import get_display
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps, features
 from pyrogram import Client
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -1832,7 +1832,14 @@ def load_font(size, bold=False, black=False):
         names = ["Vazirmatn-Bold.ttf", "Vazirmatn-SemiBold.ttf"]
     else:
         names = ["Vazirmatn-Regular.ttf", "Vazirmatn-Medium.ttf"]
-    candidates = [f"/usr/share/fonts/truetype/vazirmatn/{n}" for n in names] + [
+    # The workflow downloads Vazirmatn into ~/.fonts; the apt package
+    # would put it under /usr/share. Check both before falling back.
+    font_dirs = [
+        os.path.expanduser("~/.fonts"),
+        os.path.expanduser("~/.local/share/fonts"),
+        "/usr/share/fonts/truetype/vazirmatn",
+    ]
+    candidates = [f"{d}/{n}" for n in names for d in font_dirs] + [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if (bold or black)
         else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
@@ -1843,10 +1850,58 @@ def load_font(size, bold=False, black=False):
 
 
 def shape_text(text):
+    """Return text ready for Pillow's draw.text.
+
+    Pillow built with libraqm shapes Arabic script and applies the bidi
+    algorithm itself, so it must receive logical-order text. Feeding it
+    arabic_reshaper/python-bidi output (already visual order) makes raqm
+    reorder it a second time and Persian titles come out reversed.
+    Pre-shape only when libraqm is unavailable.
+    """
     text = str(text or "")
-    if re.search(r"[\u0600-\u06FF]", text):
-        return get_display(arabic_reshaper.reshape(text))
-    return text
+    if not re.search(r"[\u0600-\u06FF]", text):
+        return text
+    try:
+        if features.check("raqm"):
+            return text
+    except Exception:
+        pass
+    return get_display(arabic_reshaper.reshape(text))
+
+
+def fit_display_title(draw, text, font, max_w):
+    """Shape a contact-sheet title, truncating the logical text first.
+
+    Truncation must happen before shaping: cutting visual-order text
+    removes the start of a Persian title instead of its end.
+    """
+    logical = str(text or "").strip() or "فیلم"
+
+    def width(s):
+        bbox = draw.textbbox((0, 0), shape_text(s), font=font)
+        return bbox[2] - bbox[0]
+
+    if width(logical) <= max_w:
+        return shape_text(logical)
+
+    def ellipsis(s):
+        # A trailing ellipsis is direction-neutral: after a Persian run
+        # inside an LTR title, bidi would park it at the visual start of
+        # the Persian text. A right-to-left mark keeps it at the logical
+        # end, where the reader actually finishes.
+        for ch in reversed(s):
+            if "\u0600" <= ch <= "\u06ff":
+                return "…\u200f"
+            if ch.isalnum():
+                return "…"
+        return "…"
+
+    while len(logical) > 1:
+        logical = logical[:-2].rstrip()
+        candidate = logical + ellipsis(logical)
+        if width(candidate) <= max_w:
+            return shape_text(candidate)
+    return shape_text("…")
 
 
 def fmt_ts(sec):
@@ -1982,12 +2037,8 @@ def make_contact_sheet(video_path: Path, info: dict, display_title: str, on_prog
     # filename strip under the banner
     draw.rectangle([0, banner_h, canvas_w, header_h], fill=(13, 12, 56, 255))
     title_font = load_font(38, bold=True)
-    title = shape_text(str(display_title or "فیلم").strip())
     max_w = canvas_w - margin * 2
-    while title and draw.textbbox((0, 0), title, font=title_font)[2] > max_w:
-        title = title[:-2].rstrip() + "…"
-        if len(title) <= 2:
-            break
+    title = fit_display_title(draw, display_title, title_font, max_w)
     draw.text((canvas_w / 2, banner_h + title_h / 2), title, font=title_font,
               fill=(255, 255, 255), anchor="mm")
 
