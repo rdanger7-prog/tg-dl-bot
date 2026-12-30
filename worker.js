@@ -145,6 +145,7 @@ export class BotDO {
     if (url.pathname.startsWith('/hook/') && request.method === 'POST') {
       return this.handleRunnerHook(request, url.pathname);
     }
+    if(url.pathname==='/internal/rss-busy'&&request.method==='POST'){if(!this.env.AUTO_KEY||request.headers.get('x-auto-key')!==this.env.AUTO_KEY)return json({ok:false},403);const q=await request.json();if(!/^[a-zA-Z0-9_-]{1,64}$/.test(q.film_key||''))return json({ok:false},400);return json({ok:true,busy:this.rssBusy(q.film_key,q.nb_url,q.hash)})}
     if (url.pathname === '/internal/intake' && request.method === 'POST') {
       return this.handleInternalIntake(request);
     }
@@ -194,7 +195,7 @@ export class BotDO {
         await tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '📋 وضعیت صف دانلود' });
         await tg(this.env, 'sendMessage', {
           chat_id: chatId, parse_mode: 'HTML', text: this.queueStatusText(),
-          reply_markup: { inline_keyboard: [[{ text: '🔄 تازه‌سازی وضعیت صف', callback_data: 'dlqueue', style: 'primary' }]] },
+          reply_markup: { inline_keyboard: [...this.recoveryRows(),[{ text: '🔄 تازه‌سازی وضعیت صف', callback_data: 'dlqueue', style: 'primary' }]] },
         });
         return;
       }
@@ -217,6 +218,7 @@ export class BotDO {
         return;
       }
 
+      if(data.startsWith('stoplink:'))return this.stopLink(cq,data.split(':')[1]);
       if (data.startsWith('auto_retry:')) {
         if (!this.isAdmin(uid)) {
           return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '⛔ دسترسی ندارید.', show_alert: true });
@@ -410,7 +412,7 @@ export class BotDO {
       }
       await tg(this.env, 'sendMessage', {
         chat_id: chatId, parse_mode: 'HTML', text: this.queueStatusText(),
-        reply_markup: { inline_keyboard: [[{ text: '🔄 تازه‌سازی وضعیت صف', callback_data: 'dlqueue', style: 'primary' }]] },
+        reply_markup: { inline_keyboard: [...this.recoveryRows(),[{ text: '🔄 تازه‌سازی وضعیت صف', callback_data: 'dlqueue', style: 'primary' }]] },
       });
       return;
     }
@@ -1099,6 +1101,24 @@ export class BotDO {
   // panel defaults (intro/outro/watermark on), started immediately
   // into the existing sequential NB download queue; progress lands
   // in Carter's downloader chat. Admin-only semantics preserved.
+  recoveryItems(){return Object.keys(this.kv).filter(k=>k.startsWith('auto:')).map(k=>this.getJSON(k,null)).filter(Boolean)}
+  linkPending(r){return !!(r&&r.outputs?.video_msg_id&&r.outputs.screenshot_msg_id&&r.outputs.teaser_msg_id&&!r.outputs.direct_url&&['error','awaiting_outputs','retrying'].includes(r.status))}
+  recoveryRows(){return this.recoveryItems().filter(r=>this.linkPending(r)&&String(r.chatId)===String(this.env.ADMIN_ID)).sort((a,b)=>b.updated-a.updated).slice(0,8).map(r=>[{text:'🔗 '+String(r.title||r.jobId).slice(0,34),callback_data:'out:'+r.jobId+':direct'},{text:'❌ لغو',callback_data:'stoplink:'+r.jobId}])}
+  rssBusy(k,n,h){
+    const same=j=>j&&(j.film_key===k||(n&&n===j.nb_url)||(h&&String(j.url||j.job_spec?.url||'').toLowerCase().includes('btih:'+h)));
+    for(const j of this.jobs.values())if(same(j)||j.fix_for&&same(this.loadAuto(j.fix_for))||j.retry_for&&same(this.loadAuto(j.retry_for)))return true;
+    return this.recoveryItems().some(r=>same(r)&&r.status!=='cancelled'&&(this.linkPending(r)||r.fix||['pending','running','done','awaiting_outputs','retrying'].includes(r.status)))
+  }
+  async stopLink(cq,id){
+    const answer=text=>tg(this.env,'answerCallbackQuery',{callback_query_id:cq.id,text,show_alert:true});
+    if(!this.isAdmin(String(cq.from.id)))return answer('فقط مدیر');
+    const r=this.loadAuto(id);
+    if(!this.linkPending(r)||String(r.chatId)!==String(cq.message.chat.id))return answer('این کار دیگر در انتظار لینک نیست.');
+    if([...this.jobs.values()].some(j=>j.id===id||j.retry_for===id||j.fix_for===id)||this.linkLocks?.has(id))return answer('پردازش فعال است. ابتدا لغو روی پیام پیشرفت را بزن و بعد لغو لینک را بزن.');
+    r.status='cancelled';r.fix=null;r.fix_queue=[];r.retry_job_id='';r.error='لغو توسط مدیر';this.saveAuto(r);
+    return answer('لغو شد. سه خروجی حفظ شد. دریافت مگنت فوری را در جانفدا پست بزن.');
+  }
+
   async handleInternalIntake(request) {
     if (!this.env.AUTO_KEY
         || request.headers.get('x-auto-key') !== this.env.AUTO_KEY) {
@@ -1109,6 +1129,7 @@ export class BotDO {
     if (!this.isAdmin(uid)) return json({ ok: false, error: 'not_admin' }, 403);
     const nbUrl = String(body.nb_url || '');
     const magnet = String(body.magnet || '');
+    if(body.rss_guard&&this.rssBusy(body.film_key,nbUrl,body.rss_guard))return json({ok:false,error:'rss_busy'},409);
     const direct = String(body.direct_url || '');
     const torrentFileId = String(body.torrent_file_id || '');
     const filmKey = /^[A-Za-z0-9_-]{1,64}$/.test(String(body.film_key || ''))
@@ -3004,6 +3025,7 @@ export class BotDO {
   }
 
   async finishFixOutput(job, outputs, prog = null) {
+    if(job.fix_for&&this.loadAuto(job.fix_for)?.status==='cancelled')return;
     const rec = (job.fix_for && this.loadAuto(job.fix_for)) || this.findAutoByFixJob(job.id);
     if (!rec) return;
     this.mergeProg(rec, prog, outputs);
@@ -3039,6 +3061,7 @@ export class BotDO {
   }
 
   async failFixOutput(job, error, prog = null) {
+    if(job.fix_for&&this.loadAuto(job.fix_for)?.status==='cancelled')return;
     const rec = (job.fix_for && this.loadAuto(job.fix_for)) || this.findAutoByFixJob(job.id);
     if (!rec) return;
     this.mergeProg(rec, prog, null);
@@ -3067,7 +3090,7 @@ export class BotDO {
 
   // Start rebuilding ONE missing output from the stored film.
   // Returns {ok} / {already} / {error}. Never downloads the source.
-  async startFixOutput(rec, key) {
+  async startFixOutput(rec,key){this.linkLocks??=new Set();if(this.linkLocks.has(rec.jobId))return {already:true,key};if(this.loadAuto(rec.jobId)?.status==='cancelled')return {error:'لغو شده'};this.linkLocks.add(rec.jobId);try{return await this.startFixLocked(rec,key)}finally{this.linkLocks.delete(rec.jobId)}} async startFixLocked(rec,key){
     const def = OUTPUT_DEFS.find((d) => d.key === key);
     const o = rec.outputs || {};
     if (rec.fix && this.jobs.get(rec.fix.job_id)) {
@@ -3179,7 +3202,7 @@ export class BotDO {
   }
 
   // «تلاش مجدد کلی»: only incomplete/errored stages.
-  async retryAllInternal(rec) {
+  async retryAllInternal(rec) {if(rec.status==='cancelled')return 'این کار لغو شده.';
     rec.outputs = rec.outputs || {};
     if (rec.fix && this.jobs.get(rec.fix.job_id)) return '⏳ ساخت خروجی در حال انجامه؛ دوباره لازم نیست بزنی.';
     if (rec.retry_job_id && this.jobs.get(rec.retry_job_id)) return '⏳ تلاش مجدد در حال انجامه؛ دوباره لازم نیست بزنی.';
@@ -3231,7 +3254,7 @@ export class BotDO {
     return answer(msg, msg.startsWith('⚠️'));
   }
 
-  async handleOutputTap(cq, uid, jobId, key) {
+  async handleOutputTap(cq, uid, jobId, key) {if(this.loadAuto(jobId)?.status==='cancelled')return tg(this.env,'answerCallbackQuery',{callback_query_id:cq.id,text:'این کار لغو شده.'});
     const answer = (text, alert = false) => tg(this.env, 'answerCallbackQuery', {
       callback_query_id: cq.id, text, show_alert: alert,
     });
@@ -4002,7 +4025,9 @@ export function outputButtons(rec) {
 // Buttons under the final progress message: ready resends +
 // per-output retry + overall retry (incomplete stages only).
 export function progressButtons(rec) {
+  if(rec.status==='cancelled')return [];
   const rows = outputButtons(rec);
+  if(rec.outputs?.video_msg_id&&rec.outputs.screenshot_msg_id&&rec.outputs.teaser_msg_id&&!rec.outputs.direct_url)rows.push([{text:'❌ لغو ساخت لینک و آزادسازی فیلم',callback_data:'stoplink:'+rec.jobId,style:'danger'}]);
   const needsRetry = missingOutputKeys(rec).length > 0 ||
     outputState(rec, 'direct') === 'healable' ||
     (rec.status === 'error' && rec.outputs && outputState(rec, 'video') === 'ready');
