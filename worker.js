@@ -219,6 +219,10 @@ export class BotDO {
       }
 
       if(data.startsWith('stoplink:'))return this.stopLink(cq,data.split(':')[1]);
+      if (data.startsWith('delrec')) {
+        await this.handleDeleteRec(cq, uid, data);
+        return;
+      }
       if (data.startsWith('auto_retry:')) {
         if (!this.isAdmin(uid)) {
           return tg(this.env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '⛔ دسترسی ندارید.', show_alert: true });
@@ -2047,6 +2051,76 @@ export class BotDO {
     await this.tick();
   }
 
+  async handleDeleteRec(cq, uid, data) {
+    const answer = (text, alert = false) => tg(this.env, 'answerCallbackQuery', {
+      callback_query_id: cq.id, text, show_alert: alert,
+    });
+    const m = data.match(/^delrec(_yes|_no)?:([A-Za-z0-9_-]{1,64})$/);
+    if (!m) return answer('⚠️ این دکمه قدیمی شده.', true);
+    const [, action, jobId] = m;
+    const rec = this.loadAuto(jobId);
+    if (!rec) {
+      if (action === '_yes') {
+        await tg(this.env, 'editMessageText', {
+          chat_id: cq.message.chat.id, message_id: cq.message.message_id,
+          parse_mode: 'HTML', text: '🗑 <b>این کار حذف/کنسل شد</b>',
+          reply_markup: { inline_keyboard: [] },
+        }).catch(() => {});
+      }
+      return answer('این کار قبلاً حذف شده ✅');
+    }
+    if (!this.isAdmin(uid) && String(rec.chatId) !== String(uid)) {
+      return answer('⛔ دسترسی ندارید.', true);
+    }
+    if (rec.status === 'done' && !missingOutputKeys(rec).length) {
+      return answer('این کار کامل شده و حذف نمی‌شه ✅', true);
+    }
+    const chatId = rec.chatId, msgId = rec.prog_msg_id || cq.message.message_id;
+    if (!action) {
+      rec.del_armed_at = Date.now();
+      this.saveAuto(rec);
+      await answer('⚠️ تأیید حذف');
+      await tg(this.env, 'editMessageText', {
+        chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+        text: `🗑 <b>حذف / کنسل این کار؟</b>\n🎬 <code>${escHtml(String(rec.title || rec.jobId).slice(0, 120))}</code>\nآیا مطمئن هستید؟ رکورد و دکمه‌های تلاش مجدد حذف می‌شن و اگه سروری در حال اجرا باشه قطع می‌شه.`,
+        reply_markup: { inline_keyboard: [[
+          { text: '✅ بله، حذف شود', callback_data: `delrec_yes:${jobId}`, style: 'danger' },
+          { text: '❌ خیر', callback_data: `delrec_no:${jobId}`, style: 'primary' },
+        ]] },
+      }).catch(() => {});
+      return;
+    }
+    if (action === '_no') {
+      rec.del_armed_at = 0;
+      this.saveAuto(rec);
+      await answer('حذف نشد ✅');
+      await this.updateProgMessage(rec, {
+        header: rec.status === 'error' ? '❌ <b>کار کامل نشد</b>' : '',
+        footer: rec.error ? `\n🔍 خطا: <code>${escHtml(String(rec.error).slice(0, 300))}</code>` : '',
+      });
+      return;
+    }
+    const linked = [...this.jobs.values()].filter((j) =>
+      j.id === jobId || j.retry_for === jobId || j.fix_for === jobId ||
+      (rec.retry_job_id && j.id === rec.retry_job_id) ||
+      (rec.fix && j.id === rec.fix.job_id));
+    for (const j of linked) {
+      if (j.run_id && this.env.GH_TOKEN && this.env.GH_REPO) {
+        try { await this.gh(`/repos/${this.env.GH_REPO}/actions/runs/${j.run_id}/cancel`, { method: 'POST' }); } catch {}
+      }
+      this.dropJob(j.id);
+    }
+    this.setKV('delrec:' + jobId, String(Date.now()));
+    this.delKV(this.autoKey(jobId));
+    await answer('🗑 حذف/کنسل شد ✅');
+    await tg(this.env, 'editMessageText', {
+      chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+      text: `🗑 <b>این کار حذف/کنسل شد</b>\n🎬 <code>${escHtml(String(rec.title || rec.jobId).slice(0, 120))}</code>`,
+      reply_markup: { inline_keyboard: [] },
+    }).catch(() => {});
+    await this.tick();
+  }
+
   // Why «شروع مجدد» must not run right now ('' = it may). Checked on
   // every tap, so a stale button on an old message can never restart
   // a queued/uploading/finished job or duplicate ready outputs.
@@ -3655,6 +3729,9 @@ export class BotDO {
     }
 
     const j = this.jobs.get(id);
+    if (this.kv['delrec:' + id] || (d.retry_for && this.kv['delrec:' + d.retry_for])) {
+      return json({ stop: true, deleted: true });
+    }
     // Stale runner generation (job was restarted): every hook from
     // the old attempt is ignored and answered stop, so it exits at
     // its next heartbeat and can never finalize/duplicate outputs.
@@ -4036,6 +4113,13 @@ export function progressButtons(rec) {
       text: '🔁 تلاش مجدد کلی (فقط مراحل ناقص)',
       callback_data: `outall:${rec.jobId}`,
       style: 'primary',
+    }]);
+  }
+  if (needsRetry || rec.status === 'error') {
+    rows.push([{
+      text: '🗑 حذف / کنسل این کار',
+      callback_data: `delrec:${rec.jobId}`,
+      style: 'danger',
     }]);
   }
   return rows;
